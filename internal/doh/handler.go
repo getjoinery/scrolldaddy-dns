@@ -19,6 +19,7 @@ import (
 	"scrolldaddy-dns/internal/db"
 	"scrolldaddy-dns/internal/dnscache"
 	"scrolldaddy-dns/internal/logger"
+	"scrolldaddy-dns/internal/machine"
 	"scrolldaddy-dns/internal/querylog"
 	"scrolldaddy-dns/internal/resolver"
 )
@@ -258,14 +259,24 @@ func (h *Handler) health(w http.ResponseWriter, r *http.Request) {
 		httpStatus = http.StatusServiceUnavailable
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(httpStatus)
-	json.NewEncoder(w).Encode(map[string]interface{}{
+	payload := map[string]interface{}{
 		"status":         status,
 		"db_connected":   dbOK,
 		"uptime_seconds": stats.UptimeSeconds,
 		"last_reload":    stats.LastLightReload.UTC().Format(time.RFC3339),
-	})
+	}
+
+	// Disk and memory for the box itself, so the management node can see them
+	// without a shell on this machine. These servers carry no Joinery agent by
+	// policy, so this process is the only thing here that can report them.
+	// Keys are absent, never zero, when a reading could not be taken.
+	for k, v := range machine.Facts("/") {
+		payload[k] = v
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(httpStatus)
+	json.NewEncoder(w).Encode(payload)
 }
 
 // stats returns cache statistics. Localhost only.
