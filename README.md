@@ -46,6 +46,8 @@ internal/
   dot/server.go              DoT server: SNI-based UID extraction, TLS termination.
   upstream/upstream.go       UDP/TCP forwarding to upstream DNS resolvers.
   logger/logger.go           Leveled logger (debug/info/warn/error).
+caddy/                       The Caddy the installer carries: its own module (main.go, go.mod,
+                             go.sum) pinning Caddy and caddy-dns/cloudflare.
 ```
 
 ---
@@ -260,9 +262,9 @@ To add a new service or update domain lists, edit `services.go` and redeploy the
 
 ### Building the installer
 
-The `build_installer.sh` script cross-compiles the binary for `linux/amd64`, bundles it with the systemd unit and example config files, and generates a single self-extracting shell script.
+The `build_installer.sh` script cross-compiles the binary for `linux/amd64`, builds Caddy with the Cloudflare DNS module from `caddy/` (`go.mod` pins Caddy and the module, `go.sum` every dependency; the build refuses a mismatch, and on a linux/amd64 build machine checks the result lists `dns.providers.cloudflare`), bundles both with the systemd unit and example config files, and generates a single self-extracting shell script. It prints the Caddy binary's sha256.
 
-**Prerequisites (on the build machine):** Go toolchain, `base64`, `tar`
+**Prerequisites (on the build machine):** Go toolchain (Caddy needs Go 1.25; with `GOTOOLCHAIN=auto` an older `go` fetches it, checksum-verified), `base64`, `tar`
 
 ```bash
 # Build with an explicit version
@@ -271,7 +273,7 @@ make release VERSION=1.2.3
 # Or let it infer from git tags
 make release
 
-# Output: scrolldaddy-dns-installer.sh (~7 MB)
+# Output: scrolldaddy-dns-installer.sh
 ```
 
 Copy the installer to your server and run it as root:
@@ -288,16 +290,16 @@ The installer automatically detects whether this is a **fresh install** or an **
 ### Fresh install
 
 **Before running the installer:**
-- Point a DNS A record at this server's IP (e.g. `dns.example.com`) — Caddy needs this for automatic TLS
+- Point a DNS A record at this server's IP (e.g. `dns.example.com`), in a zone on Cloudflare, and have a Cloudflare API token with Zone / DNS / Edit on that zone (the "Edit zone DNS" template). Caddy gets the certificate by a DNS challenge through Cloudflare, so it works whichever server of several answering the name the validator reaches.
 - On each Joinery site this server filters for, set the server's public IPv4 address in the dns_filtering settings and issue it a key from the "DNS server access" panel. Keep the `SCD_JOINERY_SITES` line the panel shows.
 
 The installer runs an interactive setup wizard:
 
-1. Prompts for the `SCD_JOINERY_SITES` line(s), DoH domain, API key (auto-generated if left blank), optional DoT config, and log level
+1. Prompts for the `SCD_JOINERY_SITES` line(s), DoH domain, Cloudflare API token, API key (auto-generated if left blank), optional DoT config, and log level
 2. Writes `/etc/scrolldaddy/scrolldaddy.env` with all provided values
 3. Primes the cache (`scrolldaddy-dns --prime`): fetches every site's snapshot and every blocklist, and stops if a site refuses the key
-4. Installs Caddy via apt (Debian/Ubuntu; warns with manual instructions on other systems)
-5. Configures `/etc/caddy/Caddyfile` — only `/resolve/*` and `/health` are exposed publicly; all other endpoints remain on port 8053
+4. Installs Caddy: the apt package (Debian/Ubuntu) for its service unit, user and `/etc/caddy`, with its binary diverted (`dpkg-divert`) and replaced by the Caddy this installer carries, built with the `caddy-dns/cloudflare` module (checked with `caddy list-modules`). An `apt upgrade` of caddy cannot put the stock binary back.
+5. Writes the Cloudflare token to `/etc/systemd/system/caddy.service.d/cloudflare.conf` (mode 600, root) and configures `/etc/caddy/Caddyfile` with `tls { dns cloudflare {env.CF_API_TOKEN} }` — only `/resolve/*` and `/health` are exposed publicly; all other endpoints remain on port 8053
 6. Configures ufw firewall — allows 443/tcp and 853/tcp; port 8053 stays blocked externally
 7. Starts the service, already filtering, and displays the health endpoint response
 
@@ -331,6 +333,8 @@ The installer will:
 4. Stop the service, swap the binary, restart
 5. Wait up to 10 seconds for the service to become active
 6. **Automatically roll back** to the previous binary if the service fails to start
+
+Caddy is left alone: a serving server has a Caddy that works. If it lacks the Cloudflare DNS module, the installer says so.
 
 A blocklist URL that has never downloaded also stops the prime, naming the URL. To go ahead without it, pass `--allow-missing` to the installer; `/health` keeps naming the URL under `blocklists_missing`.
 

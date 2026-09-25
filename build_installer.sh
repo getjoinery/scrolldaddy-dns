@@ -41,6 +41,21 @@ GOOS=linux GOARCH=amd64 go build \
 BINARY_SIZE="$(du -sh "${STAGE_DIR}/scrolldaddy-dns" | cut -f1)"
 echo "  Build complete (${BINARY_SIZE})."
 
+# ── Build Caddy with the Cloudflare DNS module (linux/amd64) ──────────────────
+# Both DNS servers answer the same DoH name, so its certificate is issued by a
+# DNS challenge through Cloudflare, which the stock Caddy package cannot do.
+# caddy/go.mod pins Caddy and caddy-dns/cloudflare; go.sum pins every module,
+# and -mod=readonly refuses a build that does not match it.
+echo "  Building Caddy with the Cloudflare DNS module..."
+(cd "${SCRIPT_DIR}/caddy" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+    -mod=readonly -trimpath -ldflags "-s -w" -o "${STAGE_DIR}/caddy" .)
+if [ "$(uname -s)/$(uname -m)" = "Linux/x86_64" ]; then
+    "${STAGE_DIR}/caddy" list-modules | grep -qx 'dns.providers.cloudflare' \
+        || { echo "ERROR: the Caddy build has no dns.providers.cloudflare module." >&2; exit 1; }
+    echo "  Caddy $("${STAGE_DIR}/caddy" version | cut -d' ' -f1) with dns.providers.cloudflare."
+fi
+echo "  Caddy sha256 $(sha256sum "${STAGE_DIR}/caddy" | cut -d' ' -f1)"
+
 # ── Create payload tarball ────────────────────────────────────────────────────
 echo "  Packaging payload..."
 cp "${DIST_DIR}/scrolldaddy-dns.service"   "${STAGE_DIR}/"
@@ -50,6 +65,7 @@ cp "${DIST_DIR}/dns.json.example"          "${STAGE_DIR}/"
 tar czf "${STAGE_DIR}/payload.tar.gz" \
     -C "${STAGE_DIR}" \
     scrolldaddy-dns \
+    caddy \
     scrolldaddy-dns.service \
     scrolldaddy.env.example \
     dns.json.example
@@ -81,8 +97,10 @@ cat <<'INSTALLER_HEADER'
 #   (the prime otherwise stops, naming it).
 #
 # Fresh install (interactive):
-#   Walks through the site entries (SCD_JOINERY_SITES), DoH domain, API key.
-#   Installs Caddy (HTTPS reverse proxy) and configures ufw firewall.
+#   Walks through the site entries (SCD_JOINERY_SITES), DoH domain, Cloudflare
+#   API token, API key. Installs Caddy (HTTPS reverse proxy) built with the
+#   Cloudflare DNS module, which gets the DoH certificate by a DNS challenge,
+#   and configures ufw firewall.
 #   Primes the cache, then starts the service already filtering.
 #
 # Fresh install (non-interactive):
@@ -96,6 +114,7 @@ cat <<'INSTALLER_HEADER'
 #   service, swaps the binary, restarts.
 #   Updates service unit and example configs.
 #   Never overwrites live configs (scrolldaddy.env, dns.json).
+#   Leaves Caddy alone.
 #   Rolls back automatically if the service fails to start.
 set -euo pipefail
 
@@ -121,7 +140,7 @@ STAGE_DIR="$(mktemp -d)"
 
 # ── Gathered setup values (populated by interactive_setup) ────────────────────
 JOINERY_SITES=""
-DOH_DOMAIN="" API_KEY=""
+DOH_DOMAIN="" API_KEY="" CF_TOKEN=""
 DOT_CERT_FILE="" DOT_KEY_FILE="" DOT_BASE_DOMAIN=""
 LOG_LEVEL="info"
 
@@ -322,41 +341,80 @@ prime_cache() {
 }
 
 # ── Caddy ─────────────────────────────────────────────────────────────────────
+# Both DNS servers answer the DoH name, so an HTTP or TLS-ALPN challenge reaches
+# whichever server the validator's lookup picked, and issuance on a new box is
+# luck. The certificate is issued by a DNS challenge through Cloudflare instead,
+# which needs a Caddy built with caddy-dns/cloudflare: this installer carries
+# one (the build pins Caddy, the module and every dependency). The Caddy
+# package still provides the service unit, the caddy user and /etc/caddy; its
+# binary is diverted (dpkg-divert), so an apt upgrade of caddy cannot put the
+# stock one back.
+CADDY_BIN="/usr/bin/caddy"
+CADDY_TOKEN_DROPIN_DIR="/etc/systemd/system/caddy.service.d"
+CADDY_TOKEN_DROPIN="${CADDY_TOKEN_DROPIN_DIR}/cloudflare.conf"
+
+caddy_has_cloudflare() {
+    command -v caddy >/dev/null 2>&1 \
+        && caddy list-modules 2>/dev/null | grep -qx 'dns.providers.cloudflare'
+}
+
 install_caddy() {
-    if command -v caddy >/dev/null 2>&1; then
-        log_verbose "Caddy is already installed ($(caddy version 2>/dev/null | head -1))."
+    if caddy_has_cloudflare; then
+        log_verbose "Caddy with the Cloudflare DNS module is already installed ($(caddy version 2>/dev/null | cut -d' ' -f1))."
         return 0
     fi
 
-    log "Installing Caddy..."
-    if ! command -v apt-get >/dev/null 2>&1; then
-        log "  WARN: apt-get not found — install Caddy manually: https://caddyserver.com/docs/install"
-        log "  Then add a reverse proxy for ${DOH_DOMAIN} → localhost:8053 (paths /resolve/*, /health)."
-        return 0
+    if ! command -v caddy >/dev/null 2>&1; then
+        log "Installing Caddy..."
+        if ! command -v apt-get >/dev/null 2>&1; then
+            die "apt-get not found. Install Caddy's service unit by hand (https://caddyserver.com/docs/install), then run the installer again."
+        fi
+
+        apt-get install -y -q debian-keyring debian-archive-keyring apt-transport-https curl 2>/dev/null || true
+
+        local keyring="/usr/share/keyrings/caddy-stable-archive-keyring.gpg"
+        curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
+            | gpg --dearmor -o "$keyring"
+
+        # Verify fingerprint before trusting the key
+        local expected_fp="65760C51EDEA2017CEA2CA15155B6D79CA56EA34"
+        local got_fp
+        got_fp="$(gpg --no-default-keyring --keyring "$keyring" --fingerprint 2>/dev/null \
+            | grep -oE '([0-9A-F]{4} ){9}[0-9A-F]{4}' | head -1 | tr -d ' ')"
+        if [ "$got_fp" != "$expected_fp" ]; then
+            rm -f "$keyring"
+            die "Caddy GPG key fingerprint mismatch (got ${got_fp:-none}, expected ${expected_fp}). Aborting."
+        fi
+
+        curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' \
+            | tee /etc/apt/sources.list.d/caddy-stable.list > /dev/null
+        apt-get update -q
+        apt-get install -y -q caddy
+        systemctl enable caddy >/dev/null
     fi
 
-    apt-get install -y -q debian-keyring debian-archive-keyring apt-transport-https curl 2>/dev/null || true
-
-    local keyring="/usr/share/keyrings/caddy-stable-archive-keyring.gpg"
-    curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
-        | gpg --dearmor -o "$keyring"
-
-    # Verify fingerprint before trusting the key
-    local expected_fp="65760C51EDEA2017CEA2CA15155B6D79CA56EA34"
-    local got_fp
-    got_fp="$(gpg --no-default-keyring --keyring "$keyring" --fingerprint 2>/dev/null \
-        | grep -oE '([0-9A-F]{4} ){9}[0-9A-F]{4}' | head -1 | tr -d ' ')"
-    if [ "$got_fp" != "$expected_fp" ]; then
-        rm -f "$keyring"
-        die "Caddy GPG key fingerprint mismatch (got ${got_fp:-none}, expected ${expected_fp}). Aborting."
+    if [ "$(command -v caddy)" != "$CADDY_BIN" ]; then
+        die "Caddy is installed at $(command -v caddy), not ${CADDY_BIN}. Replace it with a build carrying dns.providers.cloudflare, or remove it and run the installer again."
     fi
 
-    curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' \
-        | tee /etc/apt/sources.list.d/caddy-stable.list > /dev/null
-    apt-get update -q
-    apt-get install -y -q caddy
-    systemctl enable caddy >/dev/null
-    log "  Caddy installed."
+    log "Putting in Caddy with the Cloudflare DNS module..."
+    if ! dpkg-divert --list "$CADDY_BIN" 2>/dev/null | grep -q "${CADDY_BIN}.default"; then
+        dpkg-divert --local --divert "${CADDY_BIN}.default" --rename --add "$CADDY_BIN" >/dev/null
+    fi
+    install -m 755 -o root -g root "${STAGE_DIR}/caddy" "$CADDY_BIN"
+    caddy_has_cloudflare || die "The installed Caddy does not list dns.providers.cloudflare."
+    log "  Caddy $(caddy version 2>/dev/null | cut -d' ' -f1) installed, with dns.providers.cloudflare."
+}
+
+# write_caddy_token — the Cloudflare API token Caddy's DNS challenge uses, as
+# the caddy.service environment, in a drop-in only root can read. The shell
+# never prints it and no command line carries it.
+write_caddy_token() {
+    mkdir -p "$CADDY_TOKEN_DROPIN_DIR"
+    install -m 600 -o root -g root /dev/null "$CADDY_TOKEN_DROPIN"
+    printf '[Service]\nEnvironment=%s\n' "$(quote_env "CF_API_TOKEN=${CF_TOKEN}")" > "$CADDY_TOKEN_DROPIN"
+    systemctl daemon-reload
+    log_verbose "Wrote the Cloudflare token to ${CADDY_TOKEN_DROPIN} (root only)."
 }
 
 configure_caddy() {
@@ -369,9 +427,16 @@ configure_caddy() {
         die "Invalid domain '${domain}' — expected format: dns.example.com"
     fi
 
+    write_caddy_token
+
     # Idempotent: already configured
     if grep -q "$marker" "$caddyfile" 2>/dev/null; then
         log_verbose "Caddy already configured for scrolldaddy-dns."
+        if ! grep -q 'dns cloudflare' "$caddyfile" 2>/dev/null; then
+            log "  WARN: ${caddyfile} has the scrolldaddy-dns block without the Cloudflare DNS challenge."
+            log "        Add inside it:  tls { dns cloudflare {env.CF_API_TOKEN} }"
+        fi
+        systemctl restart caddy
         return 0
     fi
 
@@ -381,6 +446,9 @@ configure_caddy() {
     local our_block
     our_block="${marker}
 ${domain} {
+    tls {
+        dns cloudflare {env.CF_API_TOKEN}
+    }
     handle /resolve/* {
         reverse_proxy localhost:8053
     }
@@ -399,8 +467,12 @@ ${domain} {
         log_verbose "Appended to existing Caddyfile."
     fi
 
-    systemctl reload caddy 2>/dev/null || systemctl restart caddy
-    log "  Caddy configured for ${domain} (automatic HTTPS via Let's Encrypt)."
+    # A restart, not a reload: the token is the service's environment.
+    systemctl restart caddy
+    if ! systemctl is-active --quiet caddy; then
+        die "Caddy did not start. Check: journalctl -u caddy --no-pager -n 30"
+    fi
+    log "  Caddy configured for ${domain} (certificate by DNS challenge through Cloudflare)."
     log "  Ensure ${domain} has an A record pointing to this server's IP."
 }
 
@@ -449,9 +521,16 @@ interactive_setup() {
 
     # ── DoH domain
     print_section "DNS-over-HTTPS"
-    log "  Caddy will obtain a TLS certificate automatically (Let's Encrypt)."
+    log "  Caddy gets the domain's certificate from Let's Encrypt by a DNS challenge"
+    log "  through Cloudflare, so the domain's zone must be on Cloudflare."
     log "  Make sure an A record for this domain points to this server."
     prompt_required "Public domain (e.g. dns.example.com)" DOH_DOMAIN
+    log "  A Cloudflare API token with Zone / DNS / Edit on that domain's zone"
+    log "  (the \"Edit zone DNS\" template). It is kept in ${CADDY_TOKEN_DROPIN}, readable by root only."
+    prompt_secret   "Cloudflare API token"        CF_TOKEN
+    if ! printf '%s' "$CF_TOKEN" | grep -qE '^[A-Za-z0-9_-]{20,}$'; then
+        die "That is not a Cloudflare API token (letters, digits, '-' and '_' only)."
+    fi
 
     # ── API key
     print_section "API Key"
@@ -608,6 +687,13 @@ do_install() {
 do_upgrade() {
     log ""
     log "Upgrading scrolldaddy-dns to v${INSTALLER_VERSION}..."
+
+    # Caddy is left alone on an upgrade: a server that is serving has a Caddy
+    # that works. Say so when it could not renew by DNS challenge.
+    if command -v caddy >/dev/null 2>&1 && ! caddy_has_cloudflare; then
+        log "  NOTE: this server's Caddy has no dns.providers.cloudflare module, so it cannot"
+        log "        renew the DoH certificate by DNS challenge. The upgrade does not change Caddy."
+    fi
 
     # Prime with the new binary while the running version keeps serving. A
     # site that refuses the key stops the upgrade here, before anything changes.

@@ -52,9 +52,9 @@ Terminates TLS and proxies HTTPS traffic to the DNS resolver on localhost:8053.
 
 - **Binary:** `/usr/bin/caddy` (custom build with `dns.providers.cloudflare` module)
 - **Service:** `caddy.service`
-- **Version:** 2.11.2 (as of 2026-04-16)
+- **Version:** 2.11.2, with caddy-dns/cloudflare 0.2.4 (pinned in `caddy/go.mod` in the source tree)
 
-The custom Caddy binary is required because the standard package does not include DNS challenge plugins. If Caddy is ever reinstalled from the package manager, it will lose the Cloudflare module and cert renewal will break.
+The custom Caddy binary is required because the standard package does not include DNS challenge plugins. On both servers `/usr/bin/caddy` is diverted (`dpkg-divert --list /usr/bin/caddy` shows it), so the caddy package installs its own binary as `/usr/bin/caddy.default` and an `apt upgrade` of caddy leaves the custom build in place. The installer carries the custom build and diverts the package's binary on a fresh install. A Caddy that lacks the module loses cert renewal.
 
 ## Configuration Files
 
@@ -177,13 +177,13 @@ The installer auto-detects install vs upgrade. On upgrade it first primes the ca
 
 ### Upgrading Caddy
 
-If Caddy needs upgrading, you must rebuild the custom binary with the Cloudflare DNS module — do **not** use `apt upgrade caddy`, as that would replace the custom build with the stock binary (no Cloudflare support).
+The installer leaves Caddy alone on an upgrade. A fresh install puts in the Caddy it carries, built from `caddy/` in the source tree. To move Caddy to a newer version, change the versions in `caddy/go.mod`, run `go mod tidy` there, and rebuild; `make release` then carries the new one to fresh installs. For a running server, build it and put it in by hand (an `apt upgrade` of caddy only updates the diverted `/usr/bin/caddy.default`):
 
 ```bash
 # On the dev server (requires Go)
-go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
-cd /tmp
-xcaddy build --with github.com/caddy-dns/cloudflare
+cd /home/user1/scrolldaddy-dns/caddy
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 nice go build -mod=readonly -trimpath -ldflags "-s -w" -o /tmp/caddy .
+/tmp/caddy list-modules | grep -x dns.providers.cloudflare
 
 # Deploy to each server
 scp /tmp/caddy root@<SERVER_IP>:/tmp/caddy-custom
