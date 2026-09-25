@@ -1,13 +1,12 @@
 package cache
 
 import (
-	"fmt"
 	"strings"
 	"sync"
 	"time"
 
-	"scrolldaddy-dns/internal/db"
 	"scrolldaddy-dns/internal/logger"
+	"scrolldaddy-dns/internal/snapshot"
 )
 
 // ScheduledBlock holds the in-memory representation of a block (scheduled or always-on)
@@ -39,26 +38,31 @@ type DeviceInfo struct {
 
 // CacheStats holds statistics for the /stats endpoint.
 type CacheStats struct {
-	Devices             int
-	BlocklistCategories int
-	BlocklistDomains    int
-	LastLightReload     time.Time
-	LastFullReload      time.Time
-	UptimeSeconds       int64
+	Devices              int
+	BlocklistCategories  int
+	BlocklistURLs        int
+	BlocklistDomains     int
+	LastSnapshot         time.Time
+	LastBlocklistRefresh time.Time
+	UptimeSeconds        int64
 }
 
 // Cache is the in-memory store for all DNS resolution data.
 // DNS query handlers hold a read lock; reloads swap pointers under a brief write lock.
+//
+// Blocklists are held one domain set per source URL, and a category is the
+// list of its URLs. A URL two categories share (or two sites list) is held
+// once, and each URL's set is swapped in alone when it is downloaded.
 type Cache struct {
 	mu sync.RWMutex
 
-	devices          map[string]*DeviceInfo     // resolver_uid -> DeviceInfo
-	blocklistDomains map[string]map[string]bool // category_key -> domain set (shared across devices)
+	devices    map[string]*DeviceInfo     // resolver_uid -> DeviceInfo
+	categories map[string][]string        // category_key -> source URLs
+	lists      map[string]map[string]bool // source URL -> domain set
 
-	lastLightReload      time.Time
-	lastFullReload       time.Time
+	lastSnapshot         time.Time
+	lastBlocklistRefresh time.Time
 	startTime            time.Time
-	lastBlocklistVersion string // last scrolldaddy_blocklist_version seen
 
 	lsMu     sync.RWMutex
 	lastSeen map[string]time.Time // resolver_uid -> last query time
@@ -67,10 +71,11 @@ type Cache struct {
 // New creates an empty cache.
 func New() *Cache {
 	return &Cache{
-		devices:          map[string]*DeviceInfo{},
-		blocklistDomains: map[string]map[string]bool{},
-		startTime:        time.Now(),
-		lastSeen:         map[string]time.Time{},
+		devices:    map[string]*DeviceInfo{},
+		categories: map[string][]string{},
+		lists:      map[string]map[string]bool{},
+		startTime:  time.Now(),
+		lastSeen:   map[string]time.Time{},
 	}
 }
 
@@ -97,15 +102,24 @@ func (c *Cache) GetDevice(resolverUID string) *DeviceInfo {
 	return c.devices[resolverUID]
 }
 
-// IsDomainBlocked checks if the domain (or any parent) is in the given category's blocklist.
+// IsDomainBlocked checks if the domain (or any parent) is in any of the given
+// category's source lists.
 func (c *Cache) IsDomainBlocked(domain, categoryKey string) bool {
 	c.mu.RLock()
-	domainSet, ok := c.blocklistDomains[categoryKey]
-	c.mu.RUnlock()
-	if !ok {
-		return false
+	urls := c.categories[categoryKey]
+	sets := make([]map[string]bool, 0, len(urls))
+	for _, u := range urls {
+		if set, ok := c.lists[u]; ok {
+			sets = append(sets, set)
+		}
 	}
-	return IsDomainInSet(domain, domainSet)
+	c.mu.RUnlock()
+	for _, set := range sets {
+		if IsDomainInSet(domain, set) {
+			return true
+		}
+	}
+	return false
 }
 
 // Stats returns a snapshot of cache statistics.
@@ -114,31 +128,32 @@ func (c *Cache) Stats() CacheStats {
 	defer c.mu.RUnlock()
 
 	totalDomains := 0
-	for _, s := range c.blocklistDomains {
+	for _, s := range c.lists {
 		totalDomains += len(s)
 	}
 	return CacheStats{
-		Devices:             len(c.devices),
-		BlocklistCategories: len(c.blocklistDomains),
-		BlocklistDomains:    totalDomains,
-		LastLightReload:     c.lastLightReload,
-		LastFullReload:      c.lastFullReload,
-		UptimeSeconds:       int64(time.Since(c.startTime).Seconds()),
+		Devices:              len(c.devices),
+		BlocklistCategories:  len(c.categories),
+		BlocklistURLs:        len(c.lists),
+		BlocklistDomains:     totalDomains,
+		LastSnapshot:         c.lastSnapshot,
+		LastBlocklistRefresh: c.lastBlocklistRefresh,
+		UptimeSeconds:        int64(time.Since(c.startTime).Seconds()),
 	}
 }
 
-// LightReload reloads devices and all scheduled/always-on blocks from all DBs,
-// unioning them into the in-memory cache. Device UIDs are globally unique across
-// deployments, so the union is collision-free. Each DB's device IDs are scoped
-// to that DB to avoid cross-deployment integer collisions.
-func (c *Cache) LightReload(databases []*db.DB) error {
+// ApplySnapshots replaces every device and block with those of the given
+// sites' snapshots, unioned. Device UIDs are globally unique across
+// deployments, so the union is collision-free; each site's device IDs stay
+// scoped to that site. Returns the device and block counts.
+func (c *Cache) ApplySnapshots(snaps []*snapshot.Snapshot) (int, int) {
 	newDevices := make(map[string]*DeviceInfo)
 	totalBlocks := 0
-	for _, database := range databases {
-		partial, blocks, err := loadDevicesFromDB(database)
-		if err != nil {
-			return err
+	for _, snap := range snaps {
+		if snap == nil {
+			continue
 		}
+		partial, blocks := devicesFromSnapshot(snap)
 		for uid, di := range partial {
 			newDevices[uid] = di
 		}
@@ -147,83 +162,43 @@ func (c *Cache) LightReload(databases []*db.DB) error {
 
 	c.mu.Lock()
 	c.devices = newDevices
-	c.lastLightReload = time.Now()
+	c.lastSnapshot = time.Now()
 	c.mu.Unlock()
 
-	logger.Info("lightweight reload complete: %d devices, %d scheduled blocks", len(newDevices), totalBlocks)
-	return nil
+	return len(newDevices), totalBlocks
 }
 
-// loadDevicesFromDB loads devices and their scheduled blocks from a single DB.
-// Returns (uid→DeviceInfo, totalBlocks, error).
-// Device IDs stay scoped to this DB — callers merge by UID, not by device ID.
-func loadDevicesFromDB(database *db.DB) (map[string]*DeviceInfo, int, error) {
-	deviceRows, err := database.LoadDevices()
-	if err != nil {
-		return nil, 0, fmt.Errorf("loading devices: %w", err)
-	}
-
-	blockRows, err := database.LoadScheduledBlocks()
-	if err != nil {
-		return nil, 0, fmt.Errorf("loading scheduled blocks: %w", err)
-	}
-
-	blockFilterRules, err := database.LoadScheduledBlockFilterRules()
-	if err != nil {
-		return nil, 0, fmt.Errorf("loading scheduled block filter rules: %w", err)
-	}
-
-	blockServiceRules, err := database.LoadScheduledBlockServiceRules()
-	if err != nil {
-		return nil, 0, fmt.Errorf("loading scheduled block service rules: %w", err)
-	}
-
-	blockDomainRules, err := database.LoadScheduledBlockDomainRules()
-	if err != nil {
-		return nil, 0, fmt.Errorf("loading scheduled block domain rules: %w", err)
-	}
-
-	// Index scheduled block rules by block ID
-	blockFiltersByID := map[int64][]*db.ScheduledBlockRuleRow{}
-	for _, r := range blockFilterRules {
-		blockFiltersByID[r.BlockID] = append(blockFiltersByID[r.BlockID], r)
-	}
-	blockServicesByID := map[int64][]*db.ScheduledBlockRuleRow{}
-	for _, r := range blockServiceRules {
-		blockServicesByID[r.BlockID] = append(blockServicesByID[r.BlockID], r)
-	}
-	blockDomainsByID := map[int64][]*db.ScheduledBlockRuleRow{}
-	for _, r := range blockDomainRules {
-		blockDomainsByID[r.BlockID] = append(blockDomainsByID[r.BlockID], r)
-	}
-
-	// Build scheduled blocks grouped by device ID (local to this DB)
+// devicesFromSnapshot builds one site's devices and their blocks.
+// Device IDs stay scoped to this site — callers merge by UID, not by device ID.
+func devicesFromSnapshot(snap *snapshot.Snapshot) (map[string]*DeviceInfo, int) {
 	blocksByDevice := map[int64][]ScheduledBlock{}
-	for _, b := range blockRows {
+	for _, b := range snap.Blocks {
 		sb := ScheduledBlock{
-			BlockID:       b.BlockID,
+			BlockID:       b.ID,
 			Name:          b.Name,
-			IsAlwaysOn:    b.IsAlwaysOn,
-			ScheduleStart: b.ScheduleStart.String,
-			ScheduleEnd:   b.ScheduleEnd.String,
-			ScheduleDays:  db.ParseScheduleDays(b.ScheduleDays),
+			IsAlwaysOn:    b.AlwaysOn,
+			ScheduleStart: b.Start,
+			ScheduleEnd:   b.End,
+			ScheduleDays:  b.Days,
 			CustomBlocked: map[string]bool{},
 			CustomAllowed: map[string]bool{},
 		}
+		if len(sb.ScheduleDays) == 0 {
+			sb.ScheduleDays = nil
+		}
 
-		// Parse schedule timezone
-		if b.ScheduleTimezone.Valid && b.ScheduleTimezone.String != "" {
-			loc, err := time.LoadLocation(b.ScheduleTimezone.String)
+		// Parse schedule timezone; "" falls back to the device's in the resolver.
+		if b.Timezone != "" {
+			loc, err := time.LoadLocation(b.Timezone)
 			if err != nil {
-				logger.Warn("scheduled block %d: invalid timezone %q, using UTC", b.BlockID, b.ScheduleTimezone.String)
+				logger.Warn("scheduled block %d: invalid timezone %q, using UTC", b.ID, b.Timezone)
 				loc = time.UTC
 			}
 			sb.ScheduleTimezone = loc
 		}
-		// Note: nil ScheduleTimezone will fall back to device timezone in resolver
 
 		// Partition filter rules by action
-		for _, r := range blockFiltersByID[b.BlockID] {
+		for _, r := range b.Filters {
 			if r.Action == 0 {
 				sb.BlockKeys = append(sb.BlockKeys, r.Key)
 			} else {
@@ -231,18 +206,16 @@ func loadDevicesFromDB(database *db.DB) (map[string]*DeviceInfo, int, error) {
 			}
 		}
 
-		// TODO(scaling): Service domain expansion duplicates domain sets per profile/block.
+		// TODO(scaling): Service domain expansion duplicates domain sets per block.
 		// At large user counts, consider storing ServiceDomains as a shared cache map
-		// (like blocklistDomains) and resolving service keys at query time rather than
-		// expanding them into per-profile/per-block CustomBlocked maps at build time.
-		// This would make per-user memory cost O(1) for services instead of O(domains-per-service).
+		// and resolving service keys at query time rather than expanding them into
+		// per-block CustomBlocked maps at build time.
 		// See: internal/cache/services.go for the domain lists.
 
-		// Partition service rules by action; also expand block services to domains
-		for _, r := range blockServicesByID[b.BlockID] {
+		// Partition service rules by action; also expand services to domains
+		for _, r := range b.Services {
 			if r.Action == 0 {
 				sb.BlockKeys = append(sb.BlockKeys, r.Key)
-				// Expand service to its domains and add to CustomBlocked
 				if domains, ok := ServiceDomains[r.Key]; ok {
 					for _, domain := range domains {
 						sb.CustomBlocked[strings.ToLower(domain)] = true
@@ -250,8 +223,8 @@ func loadDevicesFromDB(database *db.DB) (map[string]*DeviceInfo, int, error) {
 				}
 			} else {
 				sb.AllowKeys = append(sb.AllowKeys, r.Key)
-				// Expand service to its domains and add to CustomAllowed
-				// so it overrides any base-profile service blocks for those domains
+				// Expand to CustomAllowed so it overrides service blocks
+				// elsewhere for those domains
 				if domains, ok := ServiceDomains[r.Key]; ok {
 					for _, domain := range domains {
 						sb.CustomAllowed[strings.ToLower(domain)] = true
@@ -261,7 +234,7 @@ func loadDevicesFromDB(database *db.DB) (map[string]*DeviceInfo, int, error) {
 		}
 
 		// Partition domain rules by action
-		for _, r := range blockDomainsByID[b.BlockID] {
+		for _, r := range b.Domains {
 			domain := strings.ToLower(strings.TrimSpace(r.Key))
 			if r.Action == 0 {
 				sb.CustomBlocked[domain] = true
@@ -273,21 +246,24 @@ func loadDevicesFromDB(database *db.DB) (map[string]*DeviceInfo, int, error) {
 		blocksByDevice[b.DeviceID] = append(blocksByDevice[b.DeviceID], sb)
 	}
 
-	// Build device map keyed by resolver UID (globally unique)
-	devices := make(map[string]*DeviceInfo, len(deviceRows))
-	for _, d := range deviceRows {
-		loc, err := time.LoadLocation(d.Timezone)
+	devices := make(map[string]*DeviceInfo, len(snap.Devices))
+	for _, d := range snap.Devices {
+		tz := d.Timezone
+		if tz == "" {
+			tz = "UTC"
+		}
+		loc, err := time.LoadLocation(tz)
 		if err != nil {
-			logger.Warn("device %d: invalid timezone %q, using UTC", d.DeviceID, d.Timezone)
+			logger.Warn("device %d: invalid timezone %q, using UTC", d.ID, d.Timezone)
 			loc = time.UTC
 		}
-		devices[d.ResolverUID] = &DeviceInfo{
-			DeviceID:        d.DeviceID,
-			ResolverUID:     d.ResolverUID,
-			IsActive:        d.IsActive,
+		devices[d.UID] = &DeviceInfo{
+			DeviceID:        d.ID,
+			ResolverUID:     d.UID,
+			IsActive:        true,
 			LogQueries:      d.LogQueries,
 			Timezone:        loc,
-			ScheduledBlocks: blocksByDevice[d.DeviceID],
+			ScheduledBlocks: blocksByDevice[d.ID],
 		}
 	}
 
@@ -295,77 +271,63 @@ func loadDevicesFromDB(database *db.DB) (map[string]*DeviceInfo, int, error) {
 	for _, blocks := range blocksByDevice {
 		totalBlocks += len(blocks)
 	}
-	return devices, totalBlocks, nil
+	return devices, totalBlocks
 }
 
-// FullReload reloads blocklist domains from all DBs, unioning them.
-// Skips the expensive table scans if all DB blocklist versions are unchanged.
-// Both deployments share the same blocklist source, so the union is typically
-// a no-op (identical data), but merging is correct even when they diverge.
-func (c *Cache) FullReload(databases []*db.DB) error {
-	// Collect versions from each DB and build a composite key.
-	versions := make([]string, len(databases))
-	allHaveVersion := true
-	for i, database := range databases {
-		versions[i] = database.GetBlocklistVersion()
-		if versions[i] == "" {
-			allHaveVersion = false
+// SetCategories replaces the category -> source URL map. Lists for URLs no
+// category names any more are dropped.
+func (c *Cache) SetCategories(categories map[string][]string) {
+	copied := make(map[string][]string, len(categories))
+	wanted := map[string]bool{}
+	for k, urls := range categories {
+		copied[k] = append([]string(nil), urls...)
+		for _, u := range urls {
+			wanted[u] = true
 		}
 	}
-	compositeVersion := strings.Join(versions, "|")
-
-	c.mu.RLock()
-	lastVersion := c.lastBlocklistVersion
-	c.mu.RUnlock()
-
-	if allHaveVersion && compositeVersion == lastVersion {
-		logger.Debug("blocklist data unchanged (version=%q), skipping full reload", compositeVersion)
-		return nil
-	}
-
-	// Load and union domains from all DBs.
-	mergedDomains := map[string]map[string]bool{}
-	for _, database := range databases {
-		newDomains, err := database.LoadBlocklistDomains()
-		if err != nil {
-			return fmt.Errorf("loading blocklist domains: %w", err)
-		}
-		for category, domains := range newDomains {
-			if mergedDomains[category] == nil {
-				mergedDomains[category] = map[string]bool{}
-			}
-			for domain, v := range domains {
-				mergedDomains[category][domain] = v
-			}
-		}
-	}
-
-	totalDomains := 0
-	for _, s := range mergedDomains {
-		totalDomains += len(s)
-	}
-
 	c.mu.Lock()
-	c.blocklistDomains = mergedDomains
-	c.lastFullReload = time.Now()
-	c.lastBlocklistVersion = compositeVersion
+	c.categories = copied
+	for u := range c.lists {
+		if !wanted[u] {
+			delete(c.lists, u)
+		}
+	}
 	c.mu.Unlock()
-
-	logger.Info("full reload complete: %d blocklist domains across %d categories", totalDomains, len(mergedDomains))
-	return nil
 }
 
-// LoadForTest directly loads data into the cache for unit testing.
+// SetList swaps in one source URL's domain set.
+func (c *Cache) SetList(url string, set map[string]bool) {
+	c.mu.Lock()
+	c.lists[url] = set
+	c.lastBlocklistRefresh = time.Now()
+	c.mu.Unlock()
+}
+
+// HasList reports whether a source URL's set is loaded.
+func (c *Cache) HasList(url string) bool {
+	c.mu.RLock()
+	_, ok := c.lists[url]
+	c.mu.RUnlock()
+	return ok
+}
+
+// LoadForTest directly loads data into the cache for unit testing. Each
+// category's set is held as that category's only source list.
 func (c *Cache) LoadForTest(devices map[string]*DeviceInfo, blocklists map[string]map[string]bool) {
 	if devices == nil {
 		devices = map[string]*DeviceInfo{}
 	}
-	if blocklists == nil {
-		blocklists = map[string]map[string]bool{}
+	categories := map[string][]string{}
+	lists := map[string]map[string]bool{}
+	for cat, set := range blocklists {
+		key := "test:" + cat
+		categories[cat] = []string{key}
+		lists[key] = set
 	}
 	c.mu.Lock()
 	c.devices = devices
-	c.blocklistDomains = blocklists
+	c.categories = categories
+	c.lists = lists
 	c.mu.Unlock()
 }
 

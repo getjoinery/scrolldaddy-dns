@@ -11,6 +11,7 @@ func TestFactsReportsTheContractKeys(t *testing.T) {
 	for _, k := range []string{
 		"disk_usage_percent", "disk_total", "disk_used", "disk_available",
 		"memory_total_mb", "memory_free_mb", "memory_used_mb",
+		"swap_total_mb", "swap_used_mb",
 	} {
 		if _, ok := f[k]; !ok {
 			t.Errorf("missing key %q — the management node reads this by name", k)

@@ -1,23 +1,26 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
+	"scrolldaddy-dns/internal/blocklist"
 	"scrolldaddy-dns/internal/cache"
 	"scrolldaddy-dns/internal/config"
-	"scrolldaddy-dns/internal/db"
 	"scrolldaddy-dns/internal/dnscache"
 	"scrolldaddy-dns/internal/doh"
 	"scrolldaddy-dns/internal/dot"
 	"scrolldaddy-dns/internal/logger"
 	"scrolldaddy-dns/internal/querylog"
 	"scrolldaddy-dns/internal/resolver"
+	"scrolldaddy-dns/internal/snapshot"
+	"scrolldaddy-dns/internal/source"
+	"scrolldaddy-dns/internal/store"
 )
 
 // version is set at build time via: go build -ldflags "-X main.version=1.0.0"
@@ -29,6 +32,17 @@ func main() {
 		fmt.Printf("scrolldaddy-dns %s\n", version)
 		os.Exit(0)
 	}
+	prime, allowMissing := false, false
+	for _, arg := range os.Args[1:] {
+		switch arg {
+		case "--prime":
+			prime = true
+		case "--allow-missing":
+			allowMissing = true
+		default:
+			log.Fatalf("ERROR unknown argument %q (use --version, or --prime [--allow-missing])", arg)
+		}
+	}
 
 	log.SetFlags(log.Ldate | log.Ltime | log.LUTC)
 
@@ -39,11 +53,38 @@ func main() {
 	}
 	logger.SetLevel(cfg.LogLevel)
 	logger.Info("starting ScrollDaddy DNS service v%s", version)
-	for i, dsn := range cfg.JoineryDBURLs {
-		logger.Info("database[%d]: %s", i, maskDSN(dsn))
+	for i, site := range cfg.Sites {
+		logger.Info("site[%d]: %s", i, site.Host())
 	}
 
-	// 2. Load feature config (needed early to know fail_mode before DB connect)
+	c := cache.New()
+	st, err := store.New(cfg.CacheDir)
+	if err != nil {
+		log.Fatalf("FATAL cache directory %s: %v", cfg.CacheDir, err)
+	}
+	userAgent := "scrolldaddy-dns/" + version
+	mgr := source.New(source.Options{
+		Sites:      cfg.Sites,
+		Client:     snapshot.NewClient(10*time.Second, nil, userAgent),
+		ListClient: blocklist.NewHTTPClient(60 * time.Second),
+		Store:      st,
+		Cache:      c,
+		Interval:   time.Duration(cfg.ReloadInterval) * time.Second,
+		Refresh:    time.Duration(cfg.BlocklistRefreshHours) * time.Hour,
+		UserAgent:  userAgent,
+	})
+
+	// --prime: fill the disk cache and exit. The installer runs this before a
+	// new version goes into service, so it starts already filtering.
+	if prime {
+		if err := mgr.Prime(context.Background(), allowMissing); err != nil {
+			log.Fatalf("FATAL prime: %v", err)
+		}
+		logger.Info("prime complete: cache in %s is filled", cfg.CacheDir)
+		os.Exit(0)
+	}
+
+	// 2. Load feature config
 	fc, err := config.LoadFeatureConfig(cfg.ConfigFile)
 	if err != nil {
 		log.Fatalf("FATAL config file: %v", err)
@@ -70,34 +111,57 @@ func main() {
 		logger.Info("query logging disabled")
 	}
 
-	c := cache.New()
 	res := resolver.New(c, dc, ql, cfg.UpstreamPrimary, cfg.UpstreamSecondary)
 	reloadTrigger := make(chan struct{}, 1)
-
-	// 3. Create DoH handler (database starts nil; SetDatabase called once connected)
 	errCh := make(chan error, 2)
-	handler := doh.New(res, c, dc, ql, nil, reloadTrigger, cfg.APIKey, cfg.PeerURL)
+	handler := doh.New(res, c, dc, ql, mgr, reloadTrigger, cfg.APIKey, cfg.PeerURL)
 
-	// 4. Connect to DB and load cache.
-	//    fail_open:  start servers in passthrough mode immediately, load in background.
-	//    fail_closed: block until DB is ready, then start servers.
-	if fc.FailOpen() {
-		logger.Info("fail_mode=open — starting servers in passthrough mode; cache loading in background")
-		res.SetPassthrough(true)
-		go connectAndLoad(res, handler, cfg, c, dc, reloadTrigger)
-	} else {
-		logger.Info("fail_mode=closed — waiting for database before accepting queries")
-		connectAndLoad(res, handler, cfg, c, dc, reloadTrigger)
+	// 3. Fill the cache. The last good copy on disk comes first: with it the
+	//    server filters from its first query, whether or not a site answers.
+	//    With nothing usable on disk:
+	//      fail_open:   answer unfiltered (passthrough) until the first fetch lands;
+	//      fail_closed: fetch before accepting any query.
+	sitesOnDisk := mgr.LoadDisk()
+	ctx := context.Background()
+	onReady := func() {
+		// Anything cached during passthrough was unfiltered.
+		if dc != nil {
+			dc.Flush()
+		}
+		if res.InPassthrough() {
+			res.SetPassthrough(false)
+			logger.Info("filtering is on")
+		}
 	}
+	switch {
+	case mgr.Ready():
+		logger.Info("filtering from the cached copy (%d site(s)); refreshing in the background", sitesOnDisk)
+	case fc.FailOpen():
+		logger.Info("fail_mode=open — no usable cached copy; answering unfiltered until the first fetch lands")
+		res.SetPassthrough(true)
+	default:
+		logger.Info("fail_mode=closed — no usable cached copy; fetching before accepting queries")
+		for {
+			if err := mgr.Poll(ctx); err != nil {
+				logger.Error("initial fetch: %v — retrying in 5s", err)
+			}
+			mgr.RefreshLists(ctx)
+			if mgr.Ready() {
+				break
+			}
+			time.Sleep(5 * time.Second)
+		}
+	}
+	go mgr.Run(ctx, reloadTrigger, onReady)
 
-	// 5. Start DoH server
+	// 4. Start DoH server
 	go func() {
 		if err := doh.Server(cfg.DoHPort, handler); err != nil {
 			errCh <- fmt.Errorf("DoH server: %w", err)
 		}
 	}()
 
-	// 6. Start DoT server (only if cert and key are configured)
+	// 5. Start DoT server (only if cert and key are configured)
 	if cfg.DoTCertFile != "" && cfg.DoTKeyFile != "" {
 		if cfg.DoTBaseDomain == "" {
 			logger.Warn("SCD_DOT_CERT_FILE set but SCD_DOT_BASE_DOMAIN is empty -- skipping DoT")
@@ -113,7 +177,7 @@ func main() {
 		logger.Info("DoT not configured (set SCD_DOT_CERT_FILE, SCD_DOT_KEY_FILE, SCD_DOT_BASE_DOMAIN to enable)")
 	}
 
-	// 9. Wait for signals or fatal server error
+	// 6. Wait for signals or fatal server error
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 
@@ -122,7 +186,7 @@ func main() {
 		case sig := <-sigCh:
 			switch sig {
 			case syscall.SIGHUP:
-				logger.Info("SIGHUP received -- triggering immediate full reload")
+				logger.Info("SIGHUP received -- fetching snapshots now")
 				select {
 				case reloadTrigger <- struct{}{}:
 				default:
@@ -135,143 +199,4 @@ func main() {
 			log.Fatalf("FATAL server error: %v", err)
 		}
 	}
-}
-
-// connectAndLoad connects to all configured databases, validates schemas,
-// performs the initial cache load, starts the reload loops, and disables
-// passthrough mode. Retries indefinitely on failure. Called synchronously
-// (fail_closed) or as a goroutine (fail_open).
-func connectAndLoad(res *resolver.Resolver, h *doh.Handler, cfg *config.Config, c *cache.Cache, dc *dnscache.Cache, reloadTrigger chan struct{}) {
-	databases := make([]*db.DB, 0, len(cfg.JoineryDBURLs))
-
-	for {
-		// Connect to every configured DB; close any already-opened on partial failure.
-		var failed bool
-		databases = databases[:0]
-		for i, dsn := range cfg.JoineryDBURLs {
-			d, err := db.ConnectURL(dsn)
-			if err != nil {
-				logger.Error("DB[%d] connection failed: %v — retrying all in 5s", i, err)
-				for _, open := range databases {
-					open.Close()
-				}
-				failed = true
-				break
-			}
-			logger.Info("DB[%d] connected (%s)", i, maskDSN(dsn))
-			if err = d.ValidateSchema(); err != nil {
-				logger.Error("DB[%d] schema validation failed: %v — retrying all in 5s", i, err)
-				d.Close()
-				for _, open := range databases {
-					open.Close()
-				}
-				failed = true
-				break
-			}
-			logger.Info("DB[%d] schema validation passed", i)
-			databases = append(databases, d)
-		}
-		if failed {
-			time.Sleep(5 * time.Second)
-			continue
-		}
-
-		if err := c.LightReload(databases); err != nil {
-			logger.Error("initial light reload failed: %v — retrying in 5s", err)
-			for _, d := range databases {
-				d.Close()
-			}
-			time.Sleep(5 * time.Second)
-			continue
-		}
-		if err := c.FullReload(databases); err != nil {
-			logger.Error("initial full reload failed: %v — retrying in 5s", err)
-			for _, d := range databases {
-				d.Close()
-			}
-			time.Sleep(5 * time.Second)
-			continue
-		}
-		break
-	}
-
-	logger.Info("initial cache load complete (%d database(s))", len(databases))
-
-	// Wire the first database into the DoH handler for /health.
-	// A future enhancement could check all DBs; for now one ping is sufficient.
-	h.SetDatabase(databases[0])
-
-	// Flush the DNS response cache: any responses cached during passthrough
-	// were unfiltered and should not persist now that filtering is active.
-	if dc != nil {
-		dc.Flush()
-	}
-
-	// Disable passthrough — filtering is now active.
-	if res.InPassthrough() {
-		res.SetPassthrough(false)
-	}
-
-	go lightReloadLoop(c, databases, cfg.ReloadInterval)
-	go fullReloadLoop(c, databases, cfg.BlocklistReloadInterval, reloadTrigger)
-}
-
-// lightReloadLoop reloads devices, profiles, filters, and rules every interval seconds.
-func lightReloadLoop(c *cache.Cache, databases []*db.DB, intervalSecs int) {
-	ticker := time.NewTicker(time.Duration(intervalSecs) * time.Second)
-	defer ticker.Stop()
-	for range ticker.C {
-		if err := c.LightReload(databases); err != nil {
-			logger.Error("light reload failed: %v -- serving from cached data", err)
-		}
-	}
-}
-
-// fullReloadLoop reloads blocklist domains every interval seconds,
-// and also on demand via the reloadTrigger channel.
-func fullReloadLoop(c *cache.Cache, databases []*db.DB, intervalSecs int, trigger <-chan struct{}) {
-	ticker := time.NewTicker(time.Duration(intervalSecs) * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ticker.C:
-			doFullReload(c, databases)
-		case <-trigger:
-			logger.Info("on-demand reload triggered")
-			doFullReload(c, databases)
-			// Also do a light reload so device/profile changes are picked up immediately
-			if err := c.LightReload(databases); err != nil {
-				logger.Error("on-demand light reload failed: %v", err)
-			}
-		}
-	}
-}
-
-func doFullReload(c *cache.Cache, databases []*db.DB) {
-	if err := c.FullReload(databases); err != nil {
-		logger.Error("full reload failed: %v -- serving from cached data", err)
-	}
-}
-
-// maskDSN redacts the password from a DSN or URL for safe logging.
-func maskDSN(dsn string) string {
-	// Handle URL form: postgresql://user:password@host/db
-	if i := strings.Index(dsn, "://"); i >= 0 {
-		rest := dsn[i+3:]
-		if at := strings.Index(rest, "@"); at >= 0 {
-			userinfo := rest[:at]
-			if colon := strings.Index(userinfo, ":"); colon >= 0 {
-				return dsn[:i+3] + userinfo[:colon+1] + "***" + rest[at:]
-			}
-		}
-		return dsn
-	}
-	// Handle key=value DSN form: host=... password=xxx ...
-	parts := strings.Fields(dsn)
-	for i, p := range parts {
-		if strings.HasPrefix(p, "password=") {
-			parts[i] = "password=***"
-		}
-	}
-	return strings.Join(parts, " ")
 }

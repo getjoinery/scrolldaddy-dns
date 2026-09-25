@@ -19,6 +19,11 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ReadWritePaths=/var/log/scrolldaddy /etc/scrolldaddy
+# /var/lib/scrolldaddy: the last good snapshots and blocklists (SCD_CACHE_DIR).
+# systemd creates it and hands it to the service user; ProtectSystem=strict
+# leaves it writable.
+StateDirectory=scrolldaddy
+StateDirectoryMode=0750
 
 [Install]
 WantedBy=multi-user.target

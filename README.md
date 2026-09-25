@@ -1,6 +1,6 @@
 # scrolldaddy-dns
 
-DNS-over-HTTPS (DoH) and DNS-over-TLS (DoT) server for the ScrollDaddy content filtering platform. Written in Go. Reads device and filter configuration from a shared PostgreSQL database and enforces per-device blocking rules on every DNS query.
+DNS-over-HTTPS (DoH) and DNS-over-TLS (DoT) server for the ScrollDaddy content filtering platform. Written in Go. Reads each Joinery site's devices and filtering rules over HTTPS, downloads the blocklists they name, and enforces per-device blocking rules on every DNS query.
 
 ---
 
@@ -13,14 +13,16 @@ Each user device is assigned a unique 32-character hex **resolver UID**. The dev
 
 On each query the server:
 1. Looks up the device in its in-memory cache by UID
-2. Determines the active profile (primary, or secondary if a schedule is active)
+2. Determines which of the device's blocks are active (always-on, or scheduled for now)
 3. Checks the query domain against custom allow rules → custom block rules → category blocklists → service blocks
 4. Returns NXDOMAIN if blocked, or forwards to an upstream resolver (Cloudflare/Google) if not
 5. Cache hit: returns a cached DNS response with decremented TTLs (bypasses upstream entirely)
 
-Configuration is stored in the Joinery PostgreSQL database and loaded into memory on startup, then refreshed every 60 seconds (device/filter changes) and every 3600 seconds (blocklist domains). No restart is required for config changes.
+Devices, blocks and rules come from each Joinery site's `dns_filtering/resolver_snapshot` API action, read with a key the site's "DNS server access" panel issues to this server (see [Sites](#sites)). Every 60 seconds the server asks each site for its snapshot, sending the version it holds; an unchanged site answers in a few bytes. The snapshot also names the blocklist sources, which this server downloads itself, each URL on its own, every 24 hours. No restart is required for config changes.
 
-Feature toggles (DNS response cache, query logging) are controlled by a JSON config file at `/etc/scrolldaddy/dns.json` and hot-reloaded on SIGHUP or POST /reload.
+The last good snapshot of each site and the last good copy of each blocklist are kept on disk in `/var/lib/scrolldaddy/cache/`, so a restarted server filters from its first query even while every site is unreachable.
+
+Feature toggles (DNS response cache, query logging) are controlled by a JSON config file at `/etc/scrolldaddy/dns.json`, read at startup.
 
 ---
 
@@ -30,9 +32,12 @@ Feature toggles (DNS response cache, query logging) are controlled by a JSON con
 cmd/dns/main.go              Entry point. Wires all components together.
 internal/
   config/config.go           Environment variable loading, JSON feature config, and validation.
-  db/db.go                   PostgreSQL connection, schema validation, data loading.
+  snapshot/snapshot.go       HTTPS client for a site's resolver_snapshot action (IPv4 only).
+  source/source.go           Keeps the cache filled: polls sites, refreshes blocklists, reports /health.
+  blocklist/blocklist.go     Downloads and parses blocklists (the site's parse_line(), ported).
+  store/store.go             Disk cache of snapshots and blocklists, written atomically.
   cache/
-    cache.go                 In-memory store: devices, profiles, blocklists, last-seen.
+    cache.go                 In-memory store: devices, blocks, blocklists (one set per URL), last-seen.
     services.go              Hardcoded service→domain mappings (LinkedIn, Facebook, etc.)
   dnscache/dnscache.go       TTL-aware DNS response cache (bypasses upstream on cache hit).
   querylog/querylog.go       Per-device flat file query logger (async, non-blocking).
@@ -73,11 +78,8 @@ Typically loaded from `/etc/scrolldaddy/scrolldaddy.env`.
 
 | Variable | Default | Required | Description |
 |----------|---------|----------|-------------|
-| `SCD_DB_HOST` | `localhost` | — | PostgreSQL host |
-| `SCD_DB_PORT` | `5432` | — | PostgreSQL port |
-| `SCD_DB_NAME` | — | **yes** | Database name |
-| `SCD_DB_USER` | `postgres` | — | Database user |
-| `SCD_DB_PASSWORD` | — | **yes** | Database password |
+| `SCD_JOINERY_SITES` | — | **yes** | The sites this server filters for: comma-separated `https://base\|public_key\|secret_key` entries, one per site. See [Sites](#sites). |
+| `SCD_CACHE_DIR` | `/var/lib/scrolldaddy/cache` | — | Where the last good snapshots and blocklists are kept |
 | `SCD_DOH_PORT` | `8053` | — | HTTP port for DoH (Caddy proxies 443 → this) |
 | `SCD_DOT_PORT` | `853` | — | TCP port for DoT |
 | `SCD_DOT_CERT_FILE` | — | for DoT | Path to TLS certificate (wildcard `*.dns.scrolldaddy.app`) |
@@ -85,8 +87,8 @@ Typically loaded from `/etc/scrolldaddy/scrolldaddy.env`.
 | `SCD_DOT_BASE_DOMAIN` | — | for DoT | Base domain for SNI routing (e.g. `dns.scrolldaddy.app`) |
 | `SCD_UPSTREAM_PRIMARY` | `1.1.1.1:53` | — | Primary upstream DNS resolver |
 | `SCD_UPSTREAM_SECONDARY` | `8.8.8.8:53` | — | Fallback upstream DNS resolver |
-| `SCD_RELOAD_INTERVAL` | `60` | — | Seconds between device/filter cache reloads |
-| `SCD_BLOCKLIST_RELOAD_INTERVAL` | `3600` | — | Seconds between blocklist domain reloads |
+| `SCD_RELOAD_INTERVAL` | `60` | — | Seconds between snapshot requests to each site |
+| `SCD_BLOCKLIST_REFRESH_HOURS` | `24` | — | Age at which a blocklist is downloaded again |
 | `SCD_API_KEY` | — | — | API key for protected endpoints. If unset, all API-key-protected endpoints are open. |
 | `SCD_LOG_LEVEL` | `info` | — | Log verbosity: `debug`, `info`, `warn`, `error` |
 | `SCD_LOG_FILE` | `stdout` | — | Log destination: `stdout` or a file path |
@@ -129,11 +131,11 @@ Feature toggles live in `/etc/scrolldaddy/dns.json` (path overridable via `SCD_C
 |-------|---------|-------------|
 | `dns_cache.enabled` | `true` | Enable/disable the DNS response cache |
 | `dns_cache.max_size` | `10000` | Maximum number of cached DNS responses. Oldest entries evicted when full. |
-| `query_log.enabled` | `true` | Enable/disable per-device query logging globally. Individual devices also need `sdd_log_queries = true` in the database. |
+| `query_log.enabled` | `true` | Enable/disable per-device query logging globally. Individual devices also need query logging turned on at the site (`log_queries` in the snapshot). |
 | `query_log.dir` | `/var/log/scrolldaddy/queries` | Directory where per-device `.log` files are written |
 | `query_log.buffer_size` | `4096` | Async write channel buffer. Entries are silently dropped if full (DNS resolution is never blocked). |
 | `query_log.max_file_size` | `2097152` (2 MB) | Per-device log file size before rotation. Rotated file is saved as `{uid}.log.1` (one backup only). Set to `0` to disable rotation. |
-| `fail_mode` | `"open"` | What to do when the database is unavailable at startup. `"open"`: start immediately in passthrough mode — all queries forwarded unfiltered until the cache loads (uptime priority). `"closed"`: refuse all queries until the database is ready (filtering integrity priority). Errors are logged in both modes. |
+| `fail_mode` | `"open"` | What to do at startup when there is no usable cached copy on disk and no site has answered yet. `"open"`: answer unfiltered (passthrough) until the first snapshot and blocklists land (uptime priority). `"closed"`: accept no queries until then (filtering integrity priority). With a cached copy on disk neither applies: the server filters from it at once. |
 
 ---
 
@@ -145,7 +147,7 @@ Feature toggles live in `/etc/scrolldaddy/dns.json` (path overridable via `SCD_C
 |--------|------|-------------|
 | `GET` | `/resolve/{uid}?dns=<base64url>` | DoH query (RFC 8484 GET format) |
 | `POST` | `/resolve/{uid}` | DoH query (RFC 8484 POST, `Content-Type: application/dns-message`) |
-| `GET` | `/health` | Health check. Returns 200 OK or 503 if DB is unreachable. |
+| `GET` | `/health` | Health check. 200 `ok`: every site answered within three poll intervals and every blocklist is loaded. 200 `stale`: filtering from cached data because a site has not answered lately, or a blocklist has never loaded (`blocklists_missing`). 503 `degraded` only in passthrough, when there is nothing to filter with. Also reports `source_ok`, `sources` (per site: `host`, `ok`, `last_ok`), `last_reload`, and the box's disk and memory. |
 
 ### Web server API (port 8053, firewall-restricted to web server IP)
 
@@ -156,15 +158,15 @@ All endpoints below require the `X-API-Key` header (or `?api_key=` query paramet
 | `GET` | `/device/{uid}/seen` | Returns last time this UID made a DNS query. Response: `{"uid":"...","seen":true,"last_seen":"2026-01-01T12:00:00Z"}` or `{"seen":false,"last_seen":null}`. Last-seen is in-memory only — resets on service restart. |
 | `GET` | `/device/{uid}/log?lines=N` | Returns the last N lines (default 100) of the device's query log as plain text. Returns 404 if query logging is disabled. When `SCD_PEER_URL` is configured, also fetches from the peer and merges chronologically. Add `?peer=0` to skip peer merging (used internally to prevent recursion). |
 | `POST` | `/device/{uid}/log/purge` | Truncates the device's query log file. Returns `{"status":"purged"}`. When `SCD_PEER_URL` is configured, also forwards the purge to the peer. |
-| `POST` | `/reload` | Triggers an immediate full cache reload (blocklist + device data) and re-reads the JSON feature config file. |
+| `POST` | `/reload` | Asks every site for its snapshot now instead of at the next poll. An operator tool; the sites do not call it. |
 | `POST` | `/cache/flush` | Flushes the DNS response cache. Subsequent queries go to upstream until the cache warms up again. |
 
 ### Localhost only (port 8053, blocked by firewall externally)
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `GET` | `/stats` | Cache statistics: device count, profile count, blocklist domain count, DNS cache hit rate, reload times, uptime. |
-| `GET` | `/test?uid=<uid>&domain=<domain>` | Simulates resolution for a UID/domain pair without making a real DNS query. Returns result, reason, matched rule, and active profile info. |
+| `GET` | `/stats` | Cache statistics: devices, blocklist categories, URLs and domains, DNS cache hit rate, `last_snapshot`, `last_blocklist_refresh`, uptime. |
+| `GET` | `/test?uid=<uid>&domain=<domain>` | Simulates resolution for a UID/domain pair without making a real DNS query. Returns result, reason, matched rule, and the active blocks. |
 
 ---
 
@@ -194,7 +196,7 @@ When enabled, resolved DNS responses are cached in memory with their original TT
 
 ## Per-Device Query Logging
 
-When enabled globally (in `dns.json`) **and** for a specific device (`sdd_log_queries = true` in the database), every DNS query is appended to a flat file: `/var/log/scrolldaddy/queries/{uid}.log`.
+When enabled globally (in `dns.json`) **and** for a specific device (query logging turned on for it at the site), every DNS query is appended to a flat file: `/var/log/scrolldaddy/queries/{uid}.log`.
 
 **Log format** — tab-separated, one line per query:
 ```
@@ -235,20 +237,20 @@ Resolution checks run in this order. First match wins.
 
 1. **Unknown/inactive device** → REFUSED
 2. **Custom allow rule** → forward immediately (bypasses all blocks)
-3. **SafeSearch rewrite** — if profile has SafeSearch enabled and query is a major search engine, rewrite to safe variant via CNAME
-4. **SafeYouTube rewrite** — if profile has SafeYouTube enabled and query is YouTube, rewrite to restricted mode via CNAME
+3. **SafeSearch rewrite** — if an active block has SafeSearch enabled and query is a major search engine, rewrite to safe variant via CNAME
+4. **SafeYouTube rewrite** — if an active block has SafeYouTube enabled and query is YouTube, rewrite to restricted mode via CNAME
 5. **Custom block rule** → NXDOMAIN
-6. **Service block** — if a service (LinkedIn, Facebook, etc.) is enabled for the profile, its known domains are treated as custom block rules
-7. **Category blocklist** → NXDOMAIN if the domain appears in any of the profile's enabled blocklist categories
+6. **Service block** — if a service (LinkedIn, Facebook, etc.) is blocked by an active block, its known domains are treated as custom block rules
+7. **Category blocklist** → NXDOMAIN if the domain appears in any category an active block turns on
 8. **Forward** → upstream DNS
 
-### Profile Scheduling
+### Block Scheduling
 
-Each device has a primary profile (always active) and an optional secondary profile with a schedule. When the current time falls within the schedule's days/hours (evaluated in the device's configured timezone), the secondary profile is used instead.
+Each device has an always-on block and any number of scheduled blocks. A scheduled block is active when the current time falls within its days and hours, evaluated in the block's timezone (or the device's, when the block names none). The policy of every active block is merged.
 
 ### Service Domains
 
-Services (LinkedIn, Facebook, etc.) are defined in `internal/cache/services.go` as a hardcoded map of `service_key → []domains`. When the web app enables a service block for a profile, it saves a row to `sds_services`. The DNS server loads active services on each cache reload and merges their domains into the profile's custom block set.
+Services (LinkedIn, Facebook, etc.) are defined in `internal/cache/services.go` as a hardcoded map of `service_key → []domains`. When a site's block turns a service on, the snapshot lists it among the block's `services`, and the server merges the service's domains into that block's custom block set.
 
 To add a new service or update domain lists, edit `services.go` and redeploy the binary.
 
@@ -287,18 +289,17 @@ The installer automatically detects whether this is a **fresh install** or an **
 
 **Before running the installer:**
 - Point a DNS A record at this server's IP (e.g. `dns.example.com`) — Caddy needs this for automatic TLS
-- Have your PostgreSQL host, port, database name, user, and password ready
-- The database must already have the ScrollDaddy schema installed (via the Joinery ScrollDaddy extension)
+- On each Joinery site this server filters for, set the server's public IPv4 address in the dns_filtering settings and issue it a key from the "DNS server access" panel. Keep the `SCD_JOINERY_SITES` line the panel shows.
 
 The installer runs an interactive setup wizard:
 
-1. Prompts for database credentials, DoH domain, API key (auto-generated if left blank), optional DoT config, and log level
-2. Tests TCP connectivity to the database before proceeding
-3. Writes `/etc/scrolldaddy/scrolldaddy.env` with all provided values
+1. Prompts for the `SCD_JOINERY_SITES` line(s), DoH domain, API key (auto-generated if left blank), optional DoT config, and log level
+2. Writes `/etc/scrolldaddy/scrolldaddy.env` with all provided values
+3. Primes the cache (`scrolldaddy-dns --prime`): fetches every site's snapshot and every blocklist, and stops if a site refuses the key
 4. Installs Caddy via apt (Debian/Ubuntu; warns with manual instructions on other systems)
 5. Configures `/etc/caddy/Caddyfile` — only `/resolve/*` and `/health` are exposed publicly; all other endpoints remain on port 8053
 6. Configures ufw firewall — allows 443/tcp and 853/tcp; port 8053 stays blocked externally
-7. Starts the service and displays the health endpoint response
+7. Starts the service, already filtering, and displays the health endpoint response
 
 After the wizard completes the server is fully operational. No manual config editing required.
 
@@ -308,18 +309,30 @@ After the wizard completes the server is fully operational. No manual config edi
 bash scrolldaddy-dns-installer.sh --non-interactive
 ```
 
-Installs files and writes the env template, enables the service but does not start it, and skips Caddy and firewall setup. Edit `/etc/scrolldaddy/scrolldaddy.env` before starting the service.
+Installs files and writes the env template, enables the service but does not start it, and skips Caddy and firewall setup. Edit `/etc/scrolldaddy/scrolldaddy.env`, prime the cache, then start the service:
+
+```bash
+systemd-run --quiet --wait --pipe --collect -p User=scrolldaddy -p Group=scrolldaddy \
+  -p EnvironmentFile=/etc/scrolldaddy/scrolldaddy.env -p StateDirectory=scrolldaddy \
+  /usr/local/bin/scrolldaddy-dns --prime
+systemctl start scrolldaddy-dns
+```
+
+(`systemd-run` reads the env file exactly as the service does, and creates `/var/lib/scrolldaddy` for the service user.)
 
 ---
 
 ### Upgrade
 
 The installer will:
-1. Back up the existing binary
-2. Update the systemd unit file and example configs (live configs are never touched)
-3. Stop the service, swap the binary, restart
-4. Wait up to 10 seconds for the service to become active
-5. **Automatically roll back** to the previous binary if the service fails to start
+1. Prime the cache with the new binary while the running version keeps serving (`--prime`, as the service user). If a site refuses the key or does not answer, it stops here and changes nothing.
+2. Back up the existing binary
+3. Update the systemd unit file and example configs (live configs are never touched)
+4. Stop the service, swap the binary, restart
+5. Wait up to 10 seconds for the service to become active
+6. **Automatically roll back** to the previous binary if the service fails to start
+
+A blocklist URL that has never downloaded also stops the prime, naming the URL. To go ahead without it, pass `--allow-missing` to the installer; `/health` keeps naming the URL under `blocklists_missing`.
 
 No config file changes are needed between upgrades unless the release notes say otherwise.
 
@@ -331,7 +344,7 @@ No config file changes are needed between upgrades unless the release notes say 
 # Service status
 systemctl status scrolldaddy-dns
 
-# Health check (returns 200 or 503 if DB unreachable)
+# Health check (200 ok / 200 stale / 503 only in passthrough)
 curl http://localhost:8053/health
 
 # Cache and blocklist statistics
@@ -355,7 +368,7 @@ curl http://<SERVER_IP>:8053/device/<resolver_uid>/log \
 curl -X POST http://<SERVER_IP>:8053/cache/flush \
   -H "X-API-Key: <SCD_API_KEY>"
 
-# Trigger an immediate reload (also re-reads dns.json)
+# Ask every site for its snapshot now
 curl -X POST http://localhost:8053/reload \
   -H "X-API-Key: <SCD_API_KEY>"
 
@@ -370,7 +383,7 @@ tail -f /var/log/scrolldaddy/queries/<resolver_uid>.log
 
 ## Multi-Server Deployment
 
-Two ScrollDaddy DNS instances can run on separate hosts for redundancy. If one server goes down, client DNS resolvers fail over to the other automatically. Both instances share the same PostgreSQL database and operate independently.
+Two ScrollDaddy DNS instances can run on separate hosts for redundancy. If one server goes down, client DNS resolvers fail over to the other automatically. Each instance reads the sites on its own, with its own key, and keeps its own cache.
 
 ### How failover works
 
@@ -382,23 +395,17 @@ ScrollDaddy uses DoH (HTTPS) and DoT (TLS), not plain DNS on port 53. Failover r
 
 ### Setup
 
-1. **Run the installer on the second server.** Point `SCD_DB_HOST` at the primary server's IP (both instances share one PostgreSQL).
+1. **Issue the second server its own key** on each site (the secondary row of the "DNS server access" panel, after setting the secondary server's IPv4 address), and run the installer on it with that key's `SCD_JOINERY_SITES` line.
 
-2. **Open PostgreSQL** on the primary for the secondary's IP:
-   ```
-   # pg_hba.conf
-   host    scrolldaddy    scrolldaddy_dns    <SECONDARY_IP>/32    scram-sha-256
-   ```
-
-3. **Set `SCD_PEER_URL`** on each server pointing at the other:
+2. **Set `SCD_PEER_URL`** on each server pointing at the other:
    ```bash
    # On primary:  SCD_PEER_URL=http://<SECONDARY_IP>:8053
    # On secondary: SCD_PEER_URL=http://<PRIMARY_IP>:8053
    ```
 
-4. **Open firewall** for peer API access (port 8053) between the two servers.
+3. **Open firewall** for peer API access (port 8053) between the two servers.
 
-5. **Publish two A records** for the DoH/DoT hostname, one per server IP.
+4. **Publish two A records** for the DoH/DoT hostname, one per server IP.
 
 ### What `SCD_PEER_URL` enables
 
@@ -414,26 +421,23 @@ When `SCD_PEER_URL` is blank (the default), all peer features are disabled and t
 The ScrollDaddy plugin in Joinery handles the remaining multi-server concerns:
 
 - **Last seen during install:** Queries both servers for `/device/{uid}/seen` so the setup flow detects the device regardless of which server it resolved through.
-- **Blocklist reload:** Triggers `/reload` on both servers after downloading blocklist updates.
+- **Snapshot:** Serves `dns_filtering/resolver_snapshot` to each server's scoped key, and issues and revokes those keys.
 - **Apple mobileconfig:** Includes a `ServerAddresses` array with both server IPs for optimal Happy Eyeballs failover.
 - **Setup instructions:** Shows platform-appropriate instructions with both server IPs (Windows, routers).
 
 ---
 
-## Database Schema
+## Sites
 
-The service reads from these tables (read-only user sufficient):
+Each Joinery site this server filters for is one `SCD_JOINERY_SITES` entry, `https://base|public_key|secret_key`, taken from the site's dns_filtering settings, "DNS server access" panel. The panel issues each DNS server its own key, which:
 
-| Table | Purpose |
-|-------|---------|
-| `sdd_devices` | Devices: resolver UID, active status, timezone, profile assignments, `sdd_log_queries` flag |
-| `sdp_profiles` | Profiles: schedule config, SafeSearch/SafeYouTube flags |
-| `sdf_filters` | Enabled blocklist categories per profile |
-| `sds_services` | Enabled service blocks per profile (LinkedIn, Facebook, etc.) |
-| `sdr_rules` | Custom domain rules per profile (block/allow) |
-| `bld_blocklist_domains` | Blocklist domain entries by category key |
+- can call `dns_filtering/resolver_snapshot` and nothing else (a scoped machine key);
+- is read-only, and works only from the server's IPv4 address — so the client dials IPv4 only;
+- is shown once; issuing a new one replaces it, which is how a key is rotated.
 
-Schema validation runs at startup — the service refuses to start if any required table or column is missing.
+The snapshot carries the site's active devices (`id`, `uid`, `timezone`, `log_queries`), active blocks with their filter, service and domain rules, and the blocklist sources (category → URLs, and the names never blocked). Devices from several sites are merged by UID, which is unique across sites. Blocklist URLs are merged too: a URL two categories or two sites name is downloaded and held once.
+
+A site that stops answering keeps its last snapshot, and the others still update. A blocklist URL that fails, or parses to fewer than 10 domains, keeps its previous list. An answer that is not the API's JSON (a proxy error page, a challenge page) counts as a failure.
 
 ---
 
@@ -442,4 +446,4 @@ Schema validation runs at startup — the service refuses to start if any requir
 | Signal | Effect |
 |--------|--------|
 | `SIGTERM` / `SIGINT` | Graceful shutdown |
-| `SIGHUP` | Triggers an immediate full cache reload and re-reads the JSON feature config file (same as POST /reload) |
+| `SIGHUP` | Asks every site for its snapshot now (same as POST /reload) |

@@ -2,10 +2,7 @@ module scrolldaddy-dns
 
 go 1.22
 
-require (
-	github.com/lib/pq v1.10.9
-	github.com/miekg/dns v1.1.58
-)
+require github.com/miekg/dns v1.1.58
 
 require (
 	golang.org/x/mod v0.14.0 // indirect

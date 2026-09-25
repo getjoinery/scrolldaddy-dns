@@ -11,21 +11,24 @@ User device (DoH request)
 dns.scrolldaddy.app  (two A records — clients hit either)
     ├── 45.56.103.84   (primary)   ── Caddy :443 → scrolldaddy-dns :8053
     └── 97.107.131.227 (secondary) ── Caddy :443 → scrolldaddy-dns :8053
-                                          │
+                                          │  every 60 s, over HTTPS (IPv4)
                                           ▼
-                                   PostgreSQL (one or more Joinery DBs)
-                                   Configured via SCD_JOINERY_DB_URLS
+                     https://scrolldaddy.app/api/v1/action/dns_filtering/resolver_snapshot
+                     (one entry per Joinery site in SCD_JOINERY_SITES)
+                                          +
+                     the blocklist URLs the snapshot names, downloaded every 24 h
 ```
 
-Both servers run identical software. They peer with each other over the Linode private network for log merging and purge forwarding. Each server can read from multiple Joinery PostgreSQL databases simultaneously — devices from all configured deployments are unioned in memory; device resolver UIDs are globally unique (128-bit random) so the union is collision-free.
+Both servers run identical software. Each reads every Joinery site it filters for through the site's `resolver_snapshot` API action, with its own key: scoped to that one read-only action and restricted to the server's IPv4 address. Devices from all configured sites are unioned in memory; device resolver UIDs are globally unique (128-bit random) so the union is collision-free. Each server downloads the blocklists itself, and keeps the last good snapshot and lists on disk in `/var/lib/scrolldaddy/cache/`, so a restart filters from the first query even while the sites are down. The two servers peer with each other for log merging and purge forwarding.
 
 ## Servers
 
 | Role | Public IP | Private IP | Provider | OS |
 |------|-----------|------------|----------|----|
-| Primary | 45.56.103.84 | 192.168.206.198 | Linode | Ubuntu 24.04 |
-| Secondary | 97.107.131.227 | 192.168.151.4 | Linode | Ubuntu 24.04 |
-| ScrollDaddy DB | 23.239.11.53 (docker-prod) | 192.168.206.198 | Linode | Docker container `scrolldaddy`, port 9087 |
+| Primary | 45.56.103.84 | 192.168.206.21 | Linode | Ubuntu 24.04 |
+| Secondary | 97.107.131.227 | none | Linode | Ubuntu 24.04 |
+
+The ScrollDaddy site itself runs on docker-prod (23.239.11.53), behind Cloudflare at `scrolldaddy.app`. The DNS servers reach it as any API client does; nothing reaches its database.
 
 **SSH access:** `ssh -i ~/.ssh/id_ed25519_claude root@<IP>`
 
@@ -35,12 +38,12 @@ Each DNS server runs two services:
 
 ### 1. scrolldaddy-dns (Go binary)
 
-The DNS resolver. Loads device profiles and blocklists from PostgreSQL, resolves DoH queries, logs query activity.
+The DNS resolver. Reads each site's snapshot over HTTPS, downloads the blocklists, resolves DoH queries, logs query activity.
 
 - **Binary:** `/usr/local/bin/scrolldaddy-dns`
 - **Service:** `scrolldaddy-dns.service`
 - **Runs as:** `scrolldaddy` user
-- **Version:** 1.8.0 (as of 2026-05-02)
+- **Version:** 2.0.0
 - **Source code:** `/home/user1/scrolldaddy-dns/` on the dev server
 
 ### 2. Caddy (reverse proxy)
@@ -61,33 +64,30 @@ All paths below apply to **both** servers unless noted.
 
 | File | Purpose |
 |------|---------|
-| `/etc/scrolldaddy/scrolldaddy.env` | Main config: DB credentials, API key, ports, peer URL, log settings |
+| `/etc/scrolldaddy/scrolldaddy.env` | Main config: the sites and their keys, API key, ports, peer URL, log settings. `root:scrolldaddy`, mode 0640. |
 | `/etc/scrolldaddy/dns.json` | Runtime options: DNS cache size, query log settings, fail mode |
 | `/var/log/scrolldaddy/dns.log` | Application log (configured via `SCD_LOG_FILE`) |
 | `/var/log/scrolldaddy/queries/` | Per-device query logs |
+| `/var/lib/scrolldaddy/cache/` | Last good snapshot per site (`sites/`) and blocklist per URL (`lists/`). Created by systemd (`StateDirectory=`); the installer creates it before the first prime. |
 
 **Key environment variables in scrolldaddy.env:**
 
 | Variable | Purpose |
 |----------|---------|
-| `SCD_JOINERY_DB_URLS` | Comma-separated list of PostgreSQL DSNs, one per Joinery deployment. Use this for multi-deployment setups (e.g. ScrollDaddy + NetworkSentry). Example: `host=192.168.206.198 port=9087 dbname=scrolldaddy user=scrolldaddy_reader password=xxx sslmode=disable` |
-| `SCD_DB_HOST`, `SCD_DB_PORT`, `SCD_DB_NAME`, `SCD_DB_USER`, `SCD_DB_PASSWORD` | Legacy single-DB connection variables. Used automatically if `SCD_JOINERY_DB_URLS` is not set. Keep these for single-deployment setups; migrate to `SCD_JOINERY_DB_URLS` when adding a second deployment. |
+| `SCD_JOINERY_SITES` | The sites this server filters for: comma-separated `https://base\|public_key\|secret_key` entries, one per Joinery deployment (e.g. ScrollDaddy + NetworkSentry). Each entry comes from that site's dns_filtering settings, "DNS server access" panel, which shows it once. |
 | `SCD_DOH_PORT` | Port the resolver listens on (8053) |
 | `SCD_API_KEY` | Protects management endpoints (`/reload`, `/cache/flush`, `/device/{uid}/log`) |
 | `SCD_PEER_URL` | URL of the other server for cross-instance log merging. Primary points to secondary's private IP and vice versa |
 | `SCD_UPSTREAM_PRIMARY`, `SCD_UPSTREAM_SECONDARY` | Upstream DNS forwarders (1.1.1.1, 8.8.8.8) |
-| `SCD_RELOAD_INTERVAL` | How often (seconds) to reload device profiles from DB (60) |
-| `SCD_BLOCKLIST_RELOAD_INTERVAL` | How often (seconds) to reload blocklists from DB (3600) |
+| `SCD_RELOAD_INTERVAL` | How often (seconds) to ask each site for its snapshot (60) |
+| `SCD_BLOCKLIST_REFRESH_HOURS` | Age at which a blocklist is downloaded again (24) |
+| `SCD_CACHE_DIR` | Disk cache (default `/var/lib/scrolldaddy/cache`) |
 
-**To add a second Joinery deployment** (e.g. NetworkSentry), replace the `SCD_DB_*` block in `scrolldaddy.env` with:
-```
-SCD_JOINERY_DB_URLS=host=<scrolldaddy-db-host> port=<port> dbname=<db> user=<user> password=<pass> sslmode=disable,host=<networksentry-db-host> port=<port> dbname=<db> user=<user> password=<pass> sslmode=disable
-```
-Then `systemctl restart scrolldaddy-dns` on each server. No binary change needed.
+**To add a second Joinery deployment** (e.g. NetworkSentry): on that site, set both servers' IPv4 addresses in the dns_filtering settings and issue each server a key from "DNS server access". On each server, append that key's entry to `SCD_JOINERY_SITES` (comma-separated), then `systemctl restart scrolldaddy-dns`. No binary change needed.
 
-**Peer URLs (private network):**
-- Primary's `SCD_PEER_URL` → `http://192.168.151.4:8053` (secondary)
-- Secondary's `SCD_PEER_URL` → `http://192.168.206.198:8053` (primary)
+**Rotating a key:** "Issue new key" on the site's panel replaces the server's key at once. Put the new entry in that server's `SCD_JOINERY_SITES` and restart it; until then it keeps filtering from its cache, and `/health` reads `stale`.
+
+**Peer URLs:** each server's `SCD_PEER_URL` must be an address the other server answers on for 8053, with the firewall admitting the peer there. The secondary has no private address, so it is reached on its public one.
 
 ### Caddy
 
@@ -144,6 +144,7 @@ The dns_filtering plugin reads these settings from `stg_settings` to generate de
 | `dns_filtering_dns_secondary_internal_url` | `http://97.107.131.227:8053` | Web app → secondary API |
 | `dns_filtering_dns_api_key` | *(in database)* | API key for primary server (must match SCD_API_KEY in primary env) |
 | `dns_filtering_dns_secondary_api_key` | *(in database)* | API key for secondary server (must match SCD_API_KEY in secondary env) |
+| `dns_filtering_resolver_key_primary`, `dns_filtering_resolver_key_secondary` | *(managed)* | The key each server reads the snapshot with, issued from "DNS server access". Restricted to `dns_filtering_dns_server_ip` / `dns_filtering_dns_secondary_server_ip`. |
 
 These settings are managed from the dns_filtering plugin Settings page in the Joinery admin panel, or directly in the database on docker-prod.
 
@@ -165,14 +166,14 @@ Source code is at `/home/user1/scrolldaddy-dns/` on the dev server.
 
 ```bash
 cd /home/user1/scrolldaddy-dns
-make release VERSION=1.x.x
+make release VERSION=2.x.x
 scp scrolldaddy-dns-installer.sh root@45.56.103.84:/tmp/
 ssh root@45.56.103.84 bash /tmp/scrolldaddy-dns-installer.sh --verbose
 scp scrolldaddy-dns-installer.sh root@97.107.131.227:/tmp/
 ssh root@97.107.131.227 bash /tmp/scrolldaddy-dns-installer.sh --verbose
 ```
 
-The installer auto-detects install vs upgrade. On upgrade it stops the service, swaps the binary, restarts, and auto-rolls back on failure.
+The installer auto-detects install vs upgrade. On upgrade it first primes the cache with the new binary while the old one keeps serving (and stops, changing nothing, if a site refuses the key), then stops the service, swaps the binary, restarts, and auto-rolls back on failure. A blocklist URL that has never downloaded also stops the prime; `--allow-missing` goes ahead without it.
 
 ### Upgrading Caddy
 
@@ -204,8 +205,12 @@ curl https://dns.scrolldaddy.app/health --resolve dns.scrolldaddy.app:443:97.107
 
 A healthy response looks like:
 ```json
-{"db_connected":true,"last_reload":"2026-05-02T17:09:49Z","status":"ok","uptime_seconds":19}
+{"status":"ok","source_ok":true,"sources":[{"host":"scrolldaddy.app","ok":true,"last_ok":"2026-09-25T17:09:49Z"}],"blocklists_missing":[],"last_reload":"2026-09-25T17:09:49Z","uptime_seconds":19,...}
 ```
+
+- **200 `ok`** — every site answered within three poll intervals and every blocklist is loaded.
+- **200 `stale`** — filtering from cached data: a site has not answered lately (`sources[].ok` false), or a blocklist has never loaded (`blocklists_missing`).
+- **503 `degraded`** — passthrough: nothing to filter with (no cache on disk and no site reached yet). Queries are answered unfiltered.
 
 ### Server is unreachable (no HTTPS response)
 
@@ -220,7 +225,7 @@ A healthy response looks like:
    journalctl -u scrolldaddy-dns --no-pager -n 50
    systemctl restart scrolldaddy-dns
    ```
-   Common causes: database unreachable (check `SCD_JOINERY_DB_URLS` or `SCD_DB_HOST` in `scrolldaddy.env`), env file syntax error.
+   Common causes: `SCD_JOINERY_SITES` missing or malformed in `scrolldaddy.env`, env file syntax error.
 
 3. **If Caddy is down:**
    ```bash
@@ -237,20 +242,23 @@ A healthy response looks like:
 
 ### DNS health is "degraded"
 
-The `"status":"degraded"` response means the server is starting up and loading its blocklist cache (takes ~6-8 seconds). During this time `fail_mode: open` means queries are forwarded to upstream DNS unfiltered. Wait a few seconds and check again.
+`"status":"degraded"` (503) means the server has nothing to filter with: no cached copy on disk, and no site answered yet. With `fail_mode: open` queries are forwarded unfiltered meanwhile. A server installed with the installer never starts this way, because the installer primes the cache first. If it persists, see the next section.
 
-### Database connection errors
+### A site is not answering ("stale")
 
-Each server reads from the Joinery deployments configured in `SCD_JOINERY_DB_URLS` (or the legacy `SCD_DB_*` vars). Current ScrollDaddy connection:
+The server keeps filtering from its last copy. Check the log for the site's reason:
+```bash
+journalctl -u scrolldaddy-dns --no-pager -n 100 | grep -i "snapshot from"
 ```
-Host: 192.168.206.198   Port: 9087   DB: scrolldaddy   User: scrolldaddy_reader
-```
+- **"the site refused (HTTP 403 …)"** — the key is not scoped to the action, was revoked, or a new one was issued. Issue a key on the site's "DNS server access" panel and update `SCD_JOINERY_SITES`.
+- **"the site refused (HTTP 401 …) Unauthorized IP"** — the key works only from the address in the site's dns_filtering settings; the server's IPv4 address differs (the panel flags this). Issue a new key.
+- **"API user has been deleted"** — the site's DNS servers service account was deleted. Issue a new key (it creates a new account).
+- **"the answer is not the Joinery API's JSON"** — something in front of the site answered: a Cloudflare challenge or an error page. Check the site is up, and that Cloudflare is not challenging the server's address.
+- A timeout or connection error — the site is down or unreachable over IPv4.
 
-If the database is unreachable:
-1. Check if docker-prod is up: `ssh root@23.239.11.53 "docker ps | grep scrolldaddy"`
-2. Check if the DB port is exposed: `ssh root@23.239.11.53 "docker port scrolldaddy"`
-3. Check private network connectivity from the DNS server: `ping 192.168.206.198`
-4. Check the resolver log for specific connection errors: `journalctl -u scrolldaddy-dns --no-pager -n 50 | grep -i "DB\|connect\|error"`
+### A blocklist is missing
+
+`blocklists_missing` names a URL that has never downloaded here. The log says why (`grep -i blocklist`): usually a source that moved or died. The category keeps working from its other URLs; fix the source in the site's `plugins/dns_filtering/blocklist_sources.json`.
 
 ### TLS certificate expired or failing
 
@@ -305,4 +313,4 @@ systemctl restart scrolldaddy-dns
 systemctl restart caddy
 ```
 
-Wait ~10 seconds for blocklist cache to load, then verify with the health endpoint.
+The server filters from its disk cache as soon as it starts; verify with the health endpoint.

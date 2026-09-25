@@ -1,7 +1,6 @@
 package doh
 
 import (
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -10,29 +9,23 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
 	"scrolldaddy-dns/internal/cache"
-	"scrolldaddy-dns/internal/db"
 	"scrolldaddy-dns/internal/dnscache"
 	"scrolldaddy-dns/internal/logger"
 	"scrolldaddy-dns/internal/machine"
 	"scrolldaddy-dns/internal/querylog"
 	"scrolldaddy-dns/internal/resolver"
+	"scrolldaddy-dns/internal/source"
 )
 
-// dbHealthCheckInterval is how often the background goroutine pings the DB.
-// dbHealthCheckTimeout is how long each ping is allowed to take before being
-// reported as unhealthy. Short timeout is essential: a half-open TCP connection
-// to the DB host (e.g. dropped by a firewall mid-session) will never naturally
-// error, and /health must not block waiting on it.
-const (
-	dbHealthCheckInterval = 5 * time.Second
-	dbHealthCheckTimeout  = 500 * time.Millisecond
-)
+// SourceReporter reports on the sites and blocklists the cache is filled
+// from (source.Manager).
+type SourceReporter interface {
+	Health() source.Health
+}
 
 // Handler holds all state needed by the DoH HTTP handlers.
 type Handler struct {
@@ -40,101 +33,25 @@ type Handler struct {
 	cache         *cache.Cache
 	dnsCache      *dnscache.Cache
 	queryLog      *querylog.Logger
+	sources       SourceReporter
 	reloadTrigger chan struct{}
 	apiKey        string
 	peerURL       string // base URL of peer DNS server for log merging (blank = disabled)
-
-	dbMu     sync.RWMutex
-	database *db.DB // may be nil during fail_open startup
-
-	// dbHealthy is updated by a background goroutine that pings the DB with a
-	// bounded timeout. /health reads from this atomic and never calls Ping
-	// directly, so the endpoint cannot wedge even if the DB connection is stuck.
-	dbHealthy atomic.Bool
 }
 
-// New creates a Handler. dc, ql, and database may be nil if features are disabled
-// or not yet available (fail_open startup). Call SetDatabase once connected.
+// New creates a Handler. dc and ql may be nil if features are disabled.
 // peerURL is the base URL of a peer DNS server for cross-instance log merging
 // (e.g. "http://10.0.0.2:8053"). Leave blank to disable peer features.
-func New(res *resolver.Resolver, c *cache.Cache, dc *dnscache.Cache, ql *querylog.Logger, database *db.DB, reloadTrigger chan struct{}, apiKey string, peerURL string) *Handler {
-	h := &Handler{
+func New(res *resolver.Resolver, c *cache.Cache, dc *dnscache.Cache, ql *querylog.Logger, sources SourceReporter, reloadTrigger chan struct{}, apiKey string, peerURL string) *Handler {
+	return &Handler{
 		resolver:      res,
 		cache:         c,
 		dnsCache:      dc,
 		queryLog:      ql,
-		database:      database,
+		sources:       sources,
 		reloadTrigger: reloadTrigger,
 		apiKey:        apiKey,
 		peerURL:       strings.TrimRight(peerURL, "/"),
-	}
-	go h.dbHealthLoop()
-	return h
-}
-
-// SetDatabase updates the database connection used by the health endpoint.
-// Called once the DB becomes available in fail_open mode.
-func (h *Handler) SetDatabase(d *db.DB) {
-	h.dbMu.Lock()
-	h.database = d
-	h.dbMu.Unlock()
-	// Refresh health status immediately so /health reflects the new DB without
-	// waiting for the next tick.
-	h.checkDBHealth()
-}
-
-// dbHealthLoop runs for the lifetime of the process, periodically pinging the
-// database with a bounded timeout and updating h.dbHealthy. /health reads that
-// atomic instead of calling Ping itself, so a stuck DB connection cannot block
-// the HTTP handler — a deliberately separate goroutine absorbs the wait.
-//
-// Each check runs in its own goroutine so a single stuck Ping can never block
-// the next tick. The checkDBHealth implementation also races the Ping against
-// a hard cap so a driver that ignores context deadlines can't pin the atomic
-// to a stale value.
-func (h *Handler) dbHealthLoop() {
-	ticker := time.NewTicker(dbHealthCheckInterval)
-	defer ticker.Stop()
-	h.checkDBHealth() // prime the value before the first tick
-	for range ticker.C {
-		go h.checkDBHealth()
-	}
-}
-
-// checkDBHealth pings the current database with a short deadline and stores
-// the result in h.dbHealthy. Safe to call from any goroutine and guaranteed
-// to return within dbHealthCheckTimeout * 2, even if the driver ignores the
-// context deadline (lib/pq has historically been unreliable about this for
-// half-open TCP connections).
-func (h *Handler) checkDBHealth() {
-	h.dbMu.RLock()
-	database := h.database
-	h.dbMu.RUnlock()
-	if database == nil {
-		h.dbHealthy.Store(false)
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), dbHealthCheckTimeout)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- database.PingContext(ctx)
-	}()
-	select {
-	case err := <-done:
-		prev := h.dbHealthy.Swap(err == nil)
-		if err != nil && prev {
-			logger.Warn("db health check failed: %v", err)
-		} else if err == nil && !prev {
-			logger.Info("db health check recovered")
-		}
-	case <-time.After(dbHealthCheckTimeout * 2):
-		// Ping didn't honor the context deadline — still leaking a goroutine
-		// until the driver gives up, but we unblock and report unhealthy.
-		prev := h.dbHealthy.Swap(false)
-		if prev {
-			logger.Warn("db health check timed out past hard cap — reporting degraded")
-		}
 	}
 }
 
@@ -245,25 +162,42 @@ func (h *Handler) handleDNSQuery(w http.ResponseWriter, uid string, data []byte)
 }
 
 // health returns service health status. Open to all (no localhost restriction).
+// health reports whether this server is filtering, and from how fresh a
+// copy. 200 "ok": every site answered within three poll intervals and every
+// blocklist is loaded. 200 "stale": it filters from cached data because a
+// site has not answered lately, or a blocklist has never loaded (named in
+// blocklists_missing). 503 "degraded" only in passthrough, when it has
+// nothing to filter with and answers unfiltered. The management node reads
+// any status of 400 or above as the server being down, which is true only
+// then.
 func (h *Handler) health(w http.ResponseWriter, r *http.Request) {
-	// Read DB status from the atomic updated by the background health loop.
-	// Never call Ping here — a stuck DB connection would block this handler
-	// indefinitely and in turn wedge every caller behind dbMu.RLock.
-	dbOK := h.dbHealthy.Load()
 	stats := h.cache.Stats()
+	sh := source.Health{Sources: []source.SiteHealth{}, BlocklistsMissing: []string{}}
+	if h.sources != nil {
+		sh = h.sources.Health()
+	}
 
 	status := "ok"
 	httpStatus := http.StatusOK
-	if !dbOK {
+	switch {
+	case h.resolver.InPassthrough():
 		status = "degraded"
 		httpStatus = http.StatusServiceUnavailable
+	case !sh.SourceOK || len(sh.BlocklistsMissing) > 0:
+		status = "stale"
 	}
 
+	lastReload := ""
+	if !stats.LastSnapshot.IsZero() {
+		lastReload = stats.LastSnapshot.UTC().Format(time.RFC3339)
+	}
 	payload := map[string]interface{}{
-		"status":         status,
-		"db_connected":   dbOK,
-		"uptime_seconds": stats.UptimeSeconds,
-		"last_reload":    stats.LastLightReload.UTC().Format(time.RFC3339),
+		"status":             status,
+		"source_ok":          sh.SourceOK,
+		"sources":            sh.Sources,
+		"blocklists_missing": sh.BlocklistsMissing,
+		"uptime_seconds":     stats.UptimeSeconds,
+		"last_reload":        lastReload,
 	}
 
 	// Disk and memory for the box itself, so the management node can see them
@@ -285,9 +219,10 @@ func (h *Handler) stats(w http.ResponseWriter, r *http.Request) {
 	out := map[string]interface{}{
 		"devices":                 s.Devices,
 		"blocklist_categories":    s.BlocklistCategories,
+		"blocklist_urls":          s.BlocklistURLs,
 		"blocklist_domains_total": s.BlocklistDomains,
-		"last_light_reload":       s.LastLightReload.UTC().Format(time.RFC3339),
-		"last_full_reload":        s.LastFullReload.UTC().Format(time.RFC3339),
+		"last_snapshot":           s.LastSnapshot.UTC().Format(time.RFC3339),
+		"last_blocklist_refresh":  s.LastBlocklistRefresh.UTC().Format(time.RFC3339),
 		"uptime_seconds":          s.UptimeSeconds,
 	}
 	if h.dnsCache != nil {
@@ -384,7 +319,8 @@ func (h *Handler) deviceLogPurge(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{"status": "purged"})
 }
 
-// reload triggers an immediate full cache reload. Localhost only.
+// reload asks every site for its snapshot now, instead of at the next poll.
+// API-key protected.
 func (h *Handler) reload(w http.ResponseWriter, r *http.Request) {
 	select {
 	case h.reloadTrigger <- struct{}{}:

@@ -3,16 +3,19 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
+
+	"scrolldaddy-dns/internal/snapshot"
 )
 
 type Config struct {
-	// JoineryDBURLs is the list of PostgreSQL DSNs to read from.
-	// Populated from SCD_JOINERY_DB_URLS (comma-separated) or constructed from
-	// the legacy SCD_DB_* vars when SCD_JOINERY_DB_URLS is not set.
-	JoineryDBURLs []string
+	// Sites are the Joinery deployments this server filters for, from
+	// SCD_JOINERY_SITES. Each is read over HTTPS with a key scoped to its
+	// resolver_snapshot action.
+	Sites []snapshot.Site
 
 	DoHPort       int
 	DoTPort       int
@@ -23,8 +26,15 @@ type Config struct {
 	UpstreamPrimary   string
 	UpstreamSecondary string
 
-	ReloadInterval          int
-	BlocklistReloadInterval int
+	// ReloadInterval is how often each site is asked for its snapshot, in
+	// seconds. BlocklistRefreshHours is how old a blocklist may grow before it
+	// is downloaded again.
+	ReloadInterval        int
+	BlocklistRefreshHours int
+
+	// CacheDir holds the last good snapshot of each site and the last good
+	// copy of each blocklist (see internal/store).
+	CacheDir string
 
 	DNSCacheSize int
 
@@ -45,8 +55,9 @@ type FeatureConfig struct {
 	FailMode string         `json:"fail_mode"` // "open" or "closed"
 }
 
-// FailOpen reports whether the service should start in passthrough mode when
-// the database is unavailable, rather than refusing all queries.
+// FailOpen reports whether the service should answer unfiltered (passthrough)
+// while it has nothing to filter with — no cached copy and no site reached
+// yet — rather than refusing all queries.
 func (fc *FeatureConfig) FailOpen() bool {
 	return fc.FailMode != "closed"
 }
@@ -139,54 +150,78 @@ func MergeEnvOverrides(fc *FeatureConfig) {
 }
 
 func Load() (*Config, error) {
-	var dbURLs []string
-	if raw := os.Getenv("SCD_JOINERY_DB_URLS"); raw != "" {
-		for _, u := range strings.Split(raw, ",") {
-			if u = strings.TrimSpace(u); u != "" {
-				dbURLs = append(dbURLs, u)
-			}
-		}
-	}
-
-	// Backward compat: construct a single DSN from legacy SCD_DB_* vars.
-	if len(dbURLs) == 0 {
-		host := getEnv("SCD_DB_HOST", "localhost")
-		port := getEnv("SCD_DB_PORT", "5432")
-		name := getEnv("SCD_DB_NAME", "")
-		user := getEnv("SCD_DB_USER", "postgres")
-		pass := getEnv("SCD_DB_PASSWORD", "")
-		if name == "" {
-			return nil, fmt.Errorf("SCD_JOINERY_DB_URLS or SCD_DB_NAME is required")
-		}
-		if pass == "" {
-			return nil, fmt.Errorf("SCD_JOINERY_DB_URLS or SCD_DB_PASSWORD is required")
-		}
-		dbURLs = []string{fmt.Sprintf(
-			"host=%s port=%s dbname=%s user=%s password=%s sslmode=disable",
-			host, port, name, user, pass,
-		)}
+	sites, err := ParseSites(os.Getenv("SCD_JOINERY_SITES"))
+	if err != nil {
+		return nil, err
 	}
 
 	cfg := &Config{
-		JoineryDBURLs:           dbURLs,
-		DoHPort:                 getEnvInt("SCD_DOH_PORT", 8053),
-		DoTPort:                 getEnvInt("SCD_DOT_PORT", 853),
-		DoTCertFile:             getEnv("SCD_DOT_CERT_FILE", ""),
-		DoTKeyFile:              getEnv("SCD_DOT_KEY_FILE", ""),
-		DoTBaseDomain:           getEnv("SCD_DOT_BASE_DOMAIN", ""),
-		UpstreamPrimary:         getEnv("SCD_UPSTREAM_PRIMARY", "1.1.1.1:53"),
-		UpstreamSecondary:       getEnv("SCD_UPSTREAM_SECONDARY", "8.8.8.8:53"),
-		ReloadInterval:          getEnvInt("SCD_RELOAD_INTERVAL", 60),
-		BlocklistReloadInterval: getEnvInt("SCD_BLOCKLIST_RELOAD_INTERVAL", 3600),
-		DNSCacheSize:            getEnvInt("SCD_DNS_CACHE_SIZE", 10000),
-		ConfigFile:              getEnv("SCD_CONFIG_FILE", "/etc/scrolldaddy/dns.json"),
-		LogLevel:                getEnv("SCD_LOG_LEVEL", "info"),
-		LogFile:                 getEnv("SCD_LOG_FILE", "stdout"),
-		APIKey:                  getEnv("SCD_API_KEY", ""),
-		PeerURL:                 getEnv("SCD_PEER_URL", ""),
+		Sites:                 sites,
+		DoHPort:               getEnvInt("SCD_DOH_PORT", 8053),
+		DoTPort:               getEnvInt("SCD_DOT_PORT", 853),
+		DoTCertFile:           getEnv("SCD_DOT_CERT_FILE", ""),
+		DoTKeyFile:            getEnv("SCD_DOT_KEY_FILE", ""),
+		DoTBaseDomain:         getEnv("SCD_DOT_BASE_DOMAIN", ""),
+		UpstreamPrimary:       getEnv("SCD_UPSTREAM_PRIMARY", "1.1.1.1:53"),
+		UpstreamSecondary:     getEnv("SCD_UPSTREAM_SECONDARY", "8.8.8.8:53"),
+		ReloadInterval:        getEnvInt("SCD_RELOAD_INTERVAL", 60),
+		BlocklistRefreshHours: getEnvInt("SCD_BLOCKLIST_REFRESH_HOURS", 24),
+		CacheDir:              getEnv("SCD_CACHE_DIR", "/var/lib/scrolldaddy/cache"),
+		DNSCacheSize:          getEnvInt("SCD_DNS_CACHE_SIZE", 10000),
+		ConfigFile:            getEnv("SCD_CONFIG_FILE", "/etc/scrolldaddy/dns.json"),
+		LogLevel:              getEnv("SCD_LOG_LEVEL", "info"),
+		LogFile:               getEnv("SCD_LOG_FILE", "stdout"),
+		APIKey:                getEnv("SCD_API_KEY", ""),
+		PeerURL:               getEnv("SCD_PEER_URL", ""),
+	}
+	if cfg.ReloadInterval < 5 {
+		return nil, fmt.Errorf("SCD_RELOAD_INTERVAL must be at least 5 seconds")
+	}
+	if cfg.BlocklistRefreshHours < 1 {
+		return nil, fmt.Errorf("SCD_BLOCKLIST_REFRESH_HOURS must be at least 1")
 	}
 
 	return cfg, nil
+}
+
+// ParseSites reads SCD_JOINERY_SITES: comma-separated entries of
+// "https://base|public_key|secret_key", one per Joinery deployment. The
+// site's DNS server access panel prints each entry ready to paste. Errors
+// name an entry by its position and host, never its keys.
+func ParseSites(raw string) ([]snapshot.Site, error) {
+	var sites []snapshot.Site
+	seen := map[string]bool{}
+	for i, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		parts := strings.Split(entry, "|")
+		if len(parts) != 3 {
+			return nil, fmt.Errorf("SCD_JOINERY_SITES entry %d is not base|public_key|secret_key", i+1)
+		}
+		site := snapshot.Site{
+			Base:      strings.TrimRight(strings.TrimSpace(parts[0]), "/"),
+			PublicKey: strings.TrimSpace(parts[1]),
+			SecretKey: strings.TrimSpace(parts[2]),
+		}
+		u, err := url.Parse(site.Base)
+		if err != nil || u.Scheme != "https" || u.Host == "" || u.Path != "" {
+			return nil, fmt.Errorf("SCD_JOINERY_SITES entry %d: the base must be an https:// origin with no path", i+1)
+		}
+		if site.PublicKey == "" || site.SecretKey == "" {
+			return nil, fmt.Errorf("SCD_JOINERY_SITES entry %d (%s) is missing its key", i+1, u.Host)
+		}
+		if seen[site.Base] {
+			return nil, fmt.Errorf("SCD_JOINERY_SITES lists %s twice", u.Host)
+		}
+		seen[site.Base] = true
+		sites = append(sites, site)
+	}
+	if len(sites) == 0 {
+		return nil, fmt.Errorf("SCD_JOINERY_SITES is required: one base|public_key|secret_key entry per site, from each site's DNS server access panel")
+	}
+	return sites, nil
 }
 
 func getEnv(key, defaultVal string) string {
