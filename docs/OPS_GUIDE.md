@@ -21,12 +21,14 @@ dns.scrolldaddy.app  (two A records — clients hit either)
 
 Both servers run identical software. Each reads every Joinery site it filters for through the site's `resolver_snapshot` API action, with its own key: scoped to that one read-only action and restricted to the server's IPv4 address. Devices from all configured sites are unioned in memory; device resolver UIDs are globally unique (128-bit random) so the union is collision-free. Each server downloads the blocklists itself, and keeps the last good snapshot and lists on disk in `/var/lib/scrolldaddy/cache/`, so a restart filters from the first query even while the sites are down. The two servers peer with each other for log merging and purge forwarding.
 
+The Joinery site and the peer reach each server's API over HTTPS at its own name, `dns1.scrolldaddy.app` (primary) and `dns2.scrolldaddy.app` (secondary): Caddy admits only the site's web server (23.239.11.53) and the other DNS server, for the API paths only. Port 8053 is not open to anything outside the server.
+
 ## Servers
 
 | Role | Public IP | Private IP | Provider | OS |
 |------|-----------|------------|----------|----|
 | Primary | 45.56.103.84 | 192.168.206.21 | Linode | Ubuntu 24.04 |
-| Secondary | 97.107.131.227 | none | Linode | Ubuntu 24.04 |
+| Secondary | 97.107.131.227 | 192.168.151.4 | Linode | Ubuntu 24.04 |
 
 The ScrollDaddy site itself runs on docker-prod (23.239.11.53), behind Cloudflare at `scrolldaddy.app`. The DNS servers reach it as any API client does; nothing reaches its database.
 
@@ -77,7 +79,7 @@ All paths below apply to **both** servers unless noted.
 | `SCD_JOINERY_SITES` | The sites this server filters for: comma-separated `https://base\|public_key\|secret_key` entries, one per Joinery deployment (e.g. ScrollDaddy + NetworkSentry). Each entry comes from that site's dns_filtering settings, "DNS server access" panel, which shows it once. |
 | `SCD_DOH_PORT` | Port the resolver listens on (8053) |
 | `SCD_API_KEY` | Protects management endpoints (`/reload`, `/cache/flush`, `/device/{uid}/log`) |
-| `SCD_PEER_URL` | URL of the other server for cross-instance log merging. Primary points to secondary's private IP and vice versa |
+| `SCD_PEER_URL` | URL of the other server for cross-instance log merging: `https://dns2.scrolldaddy.app` on the primary, `https://dns1.scrolldaddy.app` on the secondary |
 | `SCD_UPSTREAM_PRIMARY`, `SCD_UPSTREAM_SECONDARY` | Upstream DNS forwarders (1.1.1.1, 8.8.8.8) |
 | `SCD_RELOAD_INTERVAL` | How often (seconds) to ask each site for its snapshot (60) |
 | `SCD_BLOCKLIST_REFRESH_HOURS` | Age at which a blocklist is downloaded again (24) |
@@ -87,7 +89,7 @@ All paths below apply to **both** servers unless noted.
 
 **Rotating a key:** "Issue new key" on the site's panel replaces the server's key at once. Put the new entry in that server's `SCD_JOINERY_SITES` and restart it; until then it keeps filtering from its cache, and `/health` reads `stale`.
 
-**Peer URLs:** each server's `SCD_PEER_URL` must be an address the other server answers on for 8053, with the firewall admitting the peer there. The secondary has no private address, so it is reached on its public one.
+**Peer URLs:** each server's `SCD_PEER_URL` is the other server's API name, and that server's Caddy block admits this server's public IPv4 address.
 
 ### Caddy
 
@@ -97,7 +99,7 @@ All paths below apply to **both** servers unless noted.
 | `/etc/systemd/system/caddy.service.d/cloudflare.conf` | Cloudflare API token (systemd environment override, mode 600) |
 | `/var/lib/caddy/.local/share/caddy/` | Cert storage (managed automatically by Caddy) |
 
-**Caddyfile** (identical on both servers):
+**Caddyfile.** Both servers carry the DoH block; each also carries its own API block (`dns1` on the primary, `dns2` on the secondary). The installer writes only the DoH block on a fresh install and leaves Caddy alone on an upgrade, so a new server needs its API block added by hand.
 ```
 dns.scrolldaddy.app {
     tls {
@@ -111,7 +113,25 @@ dns.scrolldaddy.app {
     }
     respond 404
 }
+
+# Resolver API for the Joinery site and the peer server, over HTTPS.
+# /stats is not proxied: the resolver allows it from localhost only, and
+# every request through Caddy arrives from localhost.
+dns1.scrolldaddy.app {
+    tls {
+        dns cloudflare {env.CF_API_TOKEN}
+    }
+    @api {
+        remote_ip 23.239.11.53 97.107.131.227
+        path /device/* /reload /cache/flush /test /health
+    }
+    handle @api {
+        reverse_proxy localhost:8053
+    }
+    respond 403
+}
 ```
+On the secondary the API block is `dns2.scrolldaddy.app` with `remote_ip 23.239.11.53 45.56.103.84`.
 
 ### TLS Certificate Renewal
 
@@ -129,6 +149,8 @@ Caddy automatically renews the TLS certificate for `dns.scrolldaddy.app` using *
 - `45.56.103.84` (primary)
 - `97.107.131.227` (secondary)
 
+`dns1.scrolldaddy.app` (45.56.103.84) and `dns2.scrolldaddy.app` (97.107.131.227) each have one A record, DNS only (not proxied): the API names.
+
 Clients randomly receive one or both IPs. If one server is down, clients retry and hit the other.
 
 ## Web App Settings (ScrollDaddy Production)
@@ -140,8 +162,8 @@ The dns_filtering plugin reads these settings from `stg_settings` to generate de
 | `dns_filtering_dns_host` | `dns.scrolldaddy.app` | Hostname used in DoH URLs |
 | `dns_filtering_dns_server_ip` | `45.56.103.84` | Primary IP shown in device configs |
 | `dns_filtering_dns_secondary_server_ip` | `97.107.131.227` | Secondary IP shown in device configs |
-| `dns_filtering_dns_internal_url` | `http://45.56.103.84:8053` | Web app → primary API |
-| `dns_filtering_dns_secondary_internal_url` | `http://97.107.131.227:8053` | Web app → secondary API |
+| `dns_filtering_dns_internal_url` | `https://dns1.scrolldaddy.app` | Web app → primary API |
+| `dns_filtering_dns_secondary_internal_url` | `https://dns2.scrolldaddy.app` | Web app → secondary API |
 | `dns_filtering_dns_api_key` | *(in database)* | API key for primary server (must match SCD_API_KEY in primary env) |
 | `dns_filtering_dns_secondary_api_key` | *(in database)* | API key for secondary server (must match SCD_API_KEY in secondary env) |
 | `dns_filtering_resolver_key_primary`, `dns_filtering_resolver_key_secondary` | *(managed)* | The key each server reads the snapshot with, issued from "DNS server access". Restricted to `dns_filtering_dns_server_ip` / `dns_filtering_dns_secondary_server_ip`. |
@@ -155,8 +177,7 @@ Both servers run UFW with identical rules:
 - 80/tcp — HTTP (Caddy ACME, redirects to HTTPS)
 - 443/tcp — HTTPS (Caddy → DoH)
 - 853/tcp — DNS-over-TLS
-- 8053 from 23.239.11.53 — API access from docker-prod web server
-- 8053 from peer private IP — cross-server peer communication
+- 8053 is not opened: the site and the peer reach the API through Caddy on 443
 
 ## Deploying Updates
 
