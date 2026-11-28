@@ -36,7 +36,7 @@ The ScrollDaddy site itself runs on docker-prod (23.239.11.53), behind Cloudflar
 
 ## Software Stack
 
-Each DNS server runs two services:
+Each DNS server runs two services, and the Joinery agent beside them:
 
 ### 1. scrolldaddy-dns (Go binary)
 
@@ -55,6 +55,22 @@ Terminates TLS and proxies HTTPS traffic to the DNS resolver on localhost:8053.
 - **Binary:** `/usr/bin/caddy` (custom build with `dns.providers.cloudflare` module)
 - **Service:** `caddy.service`
 - **Version:** 2.11.2, with caddy-dns/cloudflare 0.2.4 (pinned in `caddy/go.mod` in the source tree)
+
+### 3. Joinery agent (unjoined), for security fixes
+
+The installer installs the Joinery agent from the copy built into it, on Ubuntu 26.04 only. The agent is not joined to any Joinery management node: it takes no jobs, makes no connection and opens no port. It checks signatures and installs Joinery's signed script bundle (`/opt/joinery-agent/tree`), whose host converger (`joinery-host-converger.timer`, every minute) runs:
+
+- `joinery-security-check.timer` — every hour: refreshes the package lists and installs a critical security fix at once, instead of waiting for the nightly run;
+- the package fixes Joinery builds ahead of Ubuntu (state: `/var/lib/joinery/package-fixes/state`), checked by the agent against Joinery's release keys and public log;
+- `joinery-unjoined-refresh.timer` — daily: takes the current Joinery release's agent and bundle from getjoinery.com, which the agent checks before using, so the agent never goes stale.
+
+It also installs fail2ban's sshd jail, replaces the Linode swap disk with zram, caps the journal at 100 MB and pins kernel and network settings, as on every Joinery machine.
+
+Check it: `joinery-agent --version`, `systemctl is-active joinery-host-converger.timer joinery-security-check.timer joinery-unjoined-refresh.timer`, `bash /opt/joinery-agent/tree/maintenance_scripts/sysadmin_tools/security_check.sh status`.
+
+### Automatic updates and reboots
+
+Ubuntu's automatic updates run nightly. When one needs a reboot, the server reboots itself at its own hour (UTC), set by the installer's `--reboot-time` and kept in `/etc/scrolldaddy/reboot_time` (`/etc/apt/apt.conf.d/52scrolldaddy-reboot`): **09:00 on the primary, 10:00 on the secondary**, so the two never reboot together and the other keeps answering.
 
 The custom Caddy binary is required because the standard package does not include DNS challenge plugins. On both servers `/usr/bin/caddy` is diverted (`dpkg-divert --list /usr/bin/caddy` shows it), so the caddy package installs its own binary as `/usr/bin/caddy.default` and an `apt upgrade` of caddy leaves the custom build in place. The installer carries the custom build and diverts the package's binary on a fresh install. A Caddy that lacks the module loses cert renewal.
 
@@ -172,11 +188,11 @@ These settings are managed from the dns_filtering plugin Settings page in the Jo
 
 ## Firewall (UFW)
 
-Both servers run UFW with identical rules:
+Both servers run UFW with identical rules, which every installer run lines up:
 - 22/tcp — SSH
-- 80/tcp — HTTP (Caddy ACME, redirects to HTTPS)
+- 80/tcp — HTTP (Caddy, redirects to HTTPS)
 - 443/tcp — HTTPS (Caddy → DoH)
-- 853/tcp — DNS-over-TLS
+- 853/tcp — DNS-over-TLS, open only while `SCD_DOT_CERT_FILE` is set; DNS-over-TLS is not configured on either server, so it is closed
 - 8053 is not opened: the site and the peer reach the API through Caddy on 443
 
 ## Deploying Updates
@@ -187,12 +203,14 @@ Source code is at `/home/user1/scrolldaddy-dns/` on the dev server.
 
 ```bash
 cd /home/user1/scrolldaddy-dns
-make release VERSION=2.x.x
-scp scrolldaddy-dns-installer.sh root@45.56.103.84:/tmp/
-ssh root@45.56.103.84 bash /tmp/scrolldaddy-dns-installer.sh --verbose
+make release VERSION=2.x.x          # embeds the current Joinery release's agent (or JOINERY_RELEASE=/path/to/joinery-core-X.tar.gz)
 scp scrolldaddy-dns-installer.sh root@97.107.131.227:/tmp/
-ssh root@97.107.131.227 bash /tmp/scrolldaddy-dns-installer.sh --verbose
+ssh root@97.107.131.227 bash /tmp/scrolldaddy-dns-installer.sh --verbose --reboot-time=10:00
+scp scrolldaddy-dns-installer.sh root@45.56.103.84:/tmp/
+ssh root@45.56.103.84 bash /tmp/scrolldaddy-dns-installer.sh --verbose --reboot-time=09:00
 ```
+
+`--reboot-time` is needed once per server; later runs reuse it.
 
 The installer auto-detects install vs upgrade. On upgrade it first primes the cache with the new binary while the old one keeps serving (and stops, changing nothing, if a site refuses the key), then stops the service, swaps the binary, restarts, and auto-rolls back on failure. A blocklist URL that has never downloaded also stops the prime; `--allow-missing` goes ahead without it.
 
