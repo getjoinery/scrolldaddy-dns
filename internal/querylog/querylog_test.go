@@ -3,6 +3,7 @@ package querylog
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -301,12 +302,8 @@ func TestPurge(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	info, err := os.Stat(filepath.Join(dir, "uid1.log"))
-	if err != nil {
-		t.Fatal("file should still exist after purge")
-	}
-	if info.Size() != 0 {
-		t.Errorf("file should be empty after purge, got %d bytes", info.Size())
+	if _, err := os.Stat(filepath.Join(dir, "uid1.log")); !os.IsNotExist(err) {
+		t.Errorf("the file should be gone after purge, got %v", err)
 	}
 
 	// File handle should have been removed so a fresh one is opened on next write
@@ -315,6 +312,101 @@ func TestPurge(t *testing.T) {
 	l.mu.Unlock()
 	if exists {
 		t.Error("file handle should have been removed from map after purge")
+	}
+}
+
+// A log that was rotated has an older half in {uid}.log.1: purge takes both,
+// leaves other devices alone, and the device is logged again afterwards.
+func TestPurgeTakesTheRotatedHalf(t *testing.T) {
+	dir := tmpDir(t)
+	l := New(dir, 100, 300)
+	defer l.Close()
+	for i := 0; i < 10; i++ {
+		l.Record(makeEntry("uid1", "rotated.example.com"))
+	}
+	l.Record(makeEntry("uid2", "other.com"))
+	waitForDrain(t, l, "uid2")
+	if _, err := os.Stat(filepath.Join(dir, "uid1.log.1")); err != nil {
+		t.Fatalf("precondition: the log should have rotated: %v", err)
+	}
+	if err := l.Purge("uid1"); err != nil {
+		t.Fatal(err)
+	}
+	left, _ := filepath.Glob(filepath.Join(dir, "uid1*"))
+	if len(left) != 0 {
+		t.Errorf("purge left %v", left)
+	}
+	if lines, _ := l.ReadTail("uid2", 10); len(lines) != 1 {
+		t.Errorf("the other device has %d lines, want 1", len(lines))
+	}
+	l.Record(makeEntry("uid1", "after.com"))
+	waitForDrain(t, l, "uid1")
+	if lines, _ := l.ReadTail("uid1", 10); len(lines) != 1 || !strings.Contains(lines[0], "after.com") {
+		t.Errorf("after a purge the log holds %q, want the one new query", lines)
+	}
+}
+
+func TestSweep(t *testing.T) {
+	const day = 24 * time.Hour
+	uid := func(c string) string { return strings.Repeat(c, 32) }
+	logged, gone, half, lately := uid("a"), uid("b"), uid("c"), uid("d")
+	dir := tmpDir(t)
+	l := New(dir, 100, 0)
+	defer l.Close()
+	put := func(name string, age time.Duration) {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("x\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, time.Now().Add(-age), time.Now().Add(-age)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	left := func() []string {
+		entries, _ := os.ReadDir(dir)
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		return names
+	}
+	put(logged+".log", 90*day) // still logged: stays, however long it is silent
+	put(logged+".log.1", 91*day)
+	put(gone+".log", 8*day) // both halves go
+	put(gone+".log.1", 9*day)
+	put(half+".log.1", 8*day) // rotated and never written to again
+	put(lately+".log", 6*day) // written to within the week: both stay
+	put(lately+".log.1", 8*day)
+	others := []string{".log", "dns.log", "notes.txt", uid("A") + ".log", uid("b") + "b.log"}
+	for _, name := range others { // not a device's
+		put(name, 90*day)
+	}
+	want := append([]string{logged + ".log", logged + ".log.1", lately + ".log", lately + ".log.1"}, others...)
+	slices.Sort(want)
+	if n := l.Sweep(map[string]bool{logged: true}, 7*day); n != 2 {
+		t.Errorf("Sweep removed the logs of %d devices, want 2", n)
+	}
+	if got := left(); !slices.Equal(got, want) {
+		t.Errorf("left %v, want %v", got, want)
+	}
+
+	// Its logging is switched off, or its site's list is short once: the week
+	// starts there, not at the last entry of 90 days ago.
+	if n := l.Sweep(map[string]bool{lately: true}, 7*day); n != 0 || !slices.Equal(left(), want) {
+		t.Errorf("a device logged until the last sweep lost its log: left %v", left())
+	}
+	// A week later it goes.
+	for _, name := range []string{logged + ".log", logged + ".log.1"} {
+		at := time.Now().Add(-8 * day)
+		os.Chtimes(filepath.Join(dir, name), at, at)
+	}
+	if n := l.Sweep(map[string]bool{lately: true}, 7*day); n != 1 {
+		t.Errorf("Sweep removed the logs of %d devices, want 1", n)
+	}
+	var none *Logger
+	if none.Sweep(nil, 0) != 0 {
+		t.Error("nil logger Sweep should return 0")
 	}
 }
 

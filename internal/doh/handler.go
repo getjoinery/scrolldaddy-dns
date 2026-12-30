@@ -72,7 +72,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 // doHGet handles GET /resolve/{uid}?dns=<base64url>
 func (h *Handler) doHGet(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
-	if !isValidUID(uid) {
+	if !querylog.IsUID(uid) {
 		http.Error(w, "Not found", http.StatusNotFound)
 		return
 	}
@@ -95,7 +95,7 @@ func (h *Handler) doHGet(w http.ResponseWriter, r *http.Request) {
 // doHPost handles POST /resolve/{uid} with application/dns-message body
 func (h *Handler) doHPost(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
-	if !isValidUID(uid) {
+	if !querylog.IsUID(uid) {
 		http.Error(w, "Not found", http.StatusNotFound)
 		return
 	}
@@ -252,12 +252,12 @@ func (h *Handler) cacheFlush(w http.ResponseWriter, r *http.Request) {
 // the peer's logs and merges them chronologically with the local logs.
 func (h *Handler) deviceLog(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
-	if !isValidUID(uid) {
+	if !querylog.IsUID(uid) {
 		http.Error(w, "Not found", http.StatusNotFound)
 		return
 	}
 	if h.queryLog == nil {
-		http.Error(w, "Query logging is not enabled", http.StatusNotFound)
+		http.Error(w, notLogging, http.StatusNotFound)
 		return
 	}
 
@@ -289,17 +289,23 @@ func (h *Handler) deviceLog(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// deviceLogPurge truncates a device's query log. API-key protected.
-// When a peer URL is configured and this is not already a peer request,
-// also forwards the purge to the peer.
+// notLogging is the 404 body of a server that logs no queries. A peer is taken
+// to have nothing to purge on these words only: a web server in front of it, or
+// a wrong SCD_PEER_URL, answers 404 as well.
+const notLogging = "Query logging is not enabled"
+
+// deviceLogPurge removes a device's whole query log. API-key protected.
+// When a peer URL is configured and this is not already a peer request, the
+// peer removes its part too, and the answer is "purged" only once both have:
+// the site tells the member their history is gone.
 func (h *Handler) deviceLogPurge(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
-	if !isValidUID(uid) {
+	if !querylog.IsUID(uid) {
 		http.Error(w, "Not found", http.StatusNotFound)
 		return
 	}
 	if h.queryLog == nil {
-		http.Error(w, "Query logging is not enabled", http.StatusNotFound)
+		http.Error(w, notLogging, http.StatusNotFound)
 		return
 	}
 
@@ -312,7 +318,11 @@ func (h *Handler) deviceLogPurge(w http.ResponseWriter, r *http.Request) {
 	// Forward purge to peer if configured and not a peer request
 	isPeerReq := r.URL.Query().Get("peer") == "0"
 	if h.peerURL != "" && !isPeerReq {
-		go h.forwardPeerPurge(uid)
+		if err := h.forwardPeerPurge(uid); err != nil {
+			logger.Warn("query log purge for %s: the peer still has its part: %v", uid, err)
+			http.Error(w, "The peer server did not purge its log", http.StatusBadGateway)
+			return
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -368,7 +378,7 @@ func (h *Handler) test(w http.ResponseWriter, r *http.Request) {
 // deviceSeen returns the last-seen time for a resolver UID.
 func (h *Handler) deviceSeen(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
-	if !isValidUID(uid) {
+	if !querylog.IsUID(uid) {
 		http.Error(w, "Not found", http.StatusNotFound)
 		return
 	}
@@ -460,14 +470,13 @@ func (h *Handler) fetchPeerLog(uid string, n int) []string {
 	return strings.Split(raw, "\n")
 }
 
-// forwardPeerPurge sends a log purge request to the peer server.
-// Errors are logged but not propagated.
-func (h *Handler) forwardPeerPurge(uid string) {
+// forwardPeerPurge has the peer server remove its log of a device. A peer that
+// answers that it logs no queries has nothing to remove.
+func (h *Handler) forwardPeerPurge(uid string) error {
 	url := fmt.Sprintf("%s/device/%s/log/purge?peer=0", h.peerURL, uid)
 	req, err := http.NewRequest("POST", url, nil)
 	if err != nil {
-		logger.Debug("peer purge request build failed: %v", err)
-		return
+		return err
 	}
 	if h.apiKey != "" {
 		req.Header.Set("X-API-Key", h.apiKey)
@@ -477,14 +486,17 @@ func (h *Handler) forwardPeerPurge(uid string) {
 	client := &http.Client{Timeout: 3 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		logger.Debug("peer purge failed for %s: %v", uid, err)
-		return
+		return err
 	}
-	resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		logger.Debug("peer purge returned %d for %s", resp.StatusCode, uid)
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		return nil
 	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
+	if resp.StatusCode == http.StatusNotFound && strings.TrimSpace(string(body)) == notLogging {
+		return nil
+	}
+	return fmt.Errorf("it answered %d", resp.StatusCode)
 }
 
 // mergeLogLines merges two chronologically-ordered log line slices and returns
@@ -521,19 +533,6 @@ func logTimestamp(line string) string {
 		return line[:idx]
 	}
 	return "\xff"
-}
-
-// isValidUID checks that uid is exactly 32 lowercase hex characters.
-func isValidUID(uid string) bool {
-	if len(uid) != 32 {
-		return false
-	}
-	for _, c := range uid {
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
 }
 
 func queryDomain(query *dns.Msg) string {

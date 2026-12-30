@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -113,24 +114,101 @@ func (l *Logger) ReadTail(resolverUID string, n int) ([]string, error) {
 	return tailFile(f, n)
 }
 
-// Purge truncates a device's log file. If the file is currently open by
-// the writer, it is closed first so the truncated file is clean.
+// Purge removes a device's whole log: the current file and the older one a
+// rotation left beside it. The next query starts a new file.
 func (l *Logger) Purge(resolverUID string) error {
 	if l == nil {
 		return nil
 	}
 	l.mu.Lock()
-	if of, ok := l.files[resolverUID]; ok {
-		of.f.Close()
-		delete(l.files, resolverUID)
-	}
-	l.mu.Unlock()
+	defer l.mu.Unlock()
+	return l.removeLocked(resolverUID)
+}
 
-	path := l.filePath(resolverUID)
-	if err := os.Truncate(path, 0); err != nil && !os.IsNotExist(err) {
-		return err
+// removeLocked closes a device's open file and removes both its files. The
+// lock keeps the writer from rotating one into the other's place meanwhile.
+// Callers hold l.mu.
+func (l *Logger) removeLocked(uid string) error {
+	if of, ok := l.files[uid]; ok {
+		of.f.Close()
+		delete(l.files, uid)
 	}
-	return nil
+	var first error
+	for _, path := range []string{l.filePath(uid), l.backupPath(uid)} {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
+// Sweep removes the logs of devices that are not logged any more: deleted at
+// their site, or with logging switched off, so that nobody can read or clear
+// them there. logged holds the UIDs whose logs stay; any other is removed once
+// it has not been among them for idle, which leaves time to undo either. The
+// file's own time says when that was: each sweep sets it on the logs that stay,
+// so a device that asks nothing for months has that time too, and a restart
+// does not lose it. It returns how many devices' logs it removed.
+func (l *Logger) Sweep(logged map[string]bool, idle time.Duration) int {
+	if l == nil {
+		return 0
+	}
+	entries, err := os.ReadDir(l.dir)
+	if err != nil {
+		logger.Warn("querylog: sweep cannot read %s: %v", l.dir, err)
+		return 0
+	}
+	now := time.Now()
+	newest := map[string]time.Time{}
+	for _, e := range entries {
+		uid, ok := strings.CutSuffix(strings.TrimSuffix(e.Name(), ".1"), ".log")
+		if !ok || !IsUID(uid) || !e.Type().IsRegular() {
+			continue
+		}
+		if logged[uid] {
+			path := filepath.Join(l.dir, e.Name())
+			if err := os.Chtimes(path, now, now); err != nil && !os.IsNotExist(err) {
+				logger.Warn("querylog: sweep cannot mark %s as logged: %v", path, err)
+			}
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().After(newest[uid]) {
+			newest[uid] = info.ModTime()
+		}
+	}
+	removed := 0
+	for uid, last := range newest {
+		if now.Sub(last) < idle {
+			continue
+		}
+		l.mu.Lock()
+		err := l.removeLocked(uid)
+		l.mu.Unlock()
+		if err != nil {
+			logger.Warn("querylog: sweep could not remove the log of %s: %v", uid, err)
+			continue
+		}
+		removed++
+	}
+	return removed
+}
+
+// IsUID says whether s has the form of a device's resolver UID: exactly 32
+// lowercase hex characters.
+func IsUID(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	for _, c := range s {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func (l *Logger) filePath(resolverUID string) string {

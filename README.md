@@ -159,7 +159,7 @@ All endpoints below require the `X-API-Key` header (or `?api_key=` query paramet
 |--------|------|-------------|
 | `GET` | `/device/{uid}/seen` | Returns last time this UID made a DNS query. Response: `{"uid":"...","seen":true,"last_seen":"2026-01-01T12:00:00Z"}` or `{"seen":false,"last_seen":null}`. Last-seen is in-memory only — resets on service restart. |
 | `GET` | `/device/{uid}/log?lines=N` | Returns the last N lines (default 100) of the device's query log as plain text. Returns 404 if query logging is disabled. When `SCD_PEER_URL` is configured, also fetches from the peer and merges chronologically. Add `?peer=0` to skip peer merging (used internally to prevent recursion). |
-| `POST` | `/device/{uid}/log/purge` | Truncates the device's query log file. Returns `{"status":"purged"}`. When `SCD_PEER_URL` is configured, also forwards the purge to the peer. |
+| `POST` | `/device/{uid}/log/purge` | Removes the device's whole query log, the rotated file included. Returns `{"status":"purged"}`. When `SCD_PEER_URL` is configured the peer removes its part too; if it does not say that it has, the answer is 502 and the request can be sent again. |
 | `POST` | `/reload` | Asks every site for its snapshot now instead of at the next poll. An operator tool; the sites do not call it. |
 | `POST` | `/cache/flush` | Flushes the DNS response cache. Subsequent queries go to upstream until the cache warms up again. |
 
@@ -214,6 +214,8 @@ Fields: `timestamp` `domain` `qtype` `result` `reason` `category` `cached`
 
 **File rotation:** Each device file is rotated at `max_file_size` (default 2 MB). The current file is renamed to `{uid}.log.1` and a new file starts. Only one backup is kept. Set `max_file_size = 0` to disable rotation.
 
+**Removal:** A purge removes both files. The log of a device that is no longer logged (deleted at its site, or with query logging switched off there) is removed a week after it was last logged there, so either can be undone within the week with the log intact, however long the device has been silent. That is checked every hour, and only while every configured site is answering, so a site that is down never makes its devices look deleted. The check sets the time of each log it keeps, so a log file's time is not that of its last entry. Files in the folder that are not named after a device are left alone.
+
 **Performance:** Log writes are asynchronous — a background goroutine drains a buffered channel. DNS resolution is never blocked by file I/O. If the buffer fills up, entries are silently dropped rather than slowing queries.
 
 **Retrieving logs** (from the web server):
@@ -226,7 +228,7 @@ curl http://<DNS_SERVER_IP>:8053/device/<uid>/log \
 curl "http://<DNS_SERVER_IP>:8053/device/<uid>/log?lines=500" \
   -H "X-API-Key: <SCD_API_KEY>"
 
-# Truncate log
+# Remove the log, on the peer too
 curl -X POST http://<DNS_SERVER_IP>:8053/device/<uid>/log/purge \
   -H "X-API-Key: <SCD_API_KEY>"
 ```
@@ -414,7 +416,7 @@ ScrollDaddy uses DoH (HTTPS) and DoT (TLS), not plain DNS on port 53. Failover r
 ### What `SCD_PEER_URL` enables
 
 - **Log merging:** GET `/device/{uid}/log` fetches logs from both the local files and the peer, merges them chronologically, and returns the combined result. A `?peer=0` query parameter prevents recursive calls between servers.
-- **Purge forwarding:** POST `/device/{uid}/log/purge` also forwards the purge to the peer.
+- **Purge forwarding:** POST `/device/{uid}/log/purge` also removes the peer's part, and answers `purged` only when both servers have.
 
 There is zero impact on the query resolution path. Peer communication only happens on the infrequent log and purge API requests.
 

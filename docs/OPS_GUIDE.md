@@ -54,7 +54,7 @@ Terminates TLS and proxies HTTPS traffic to the DNS resolver on localhost:8053.
 
 - **Binary:** `/usr/bin/caddy` (custom build with `dns.providers.cloudflare` module)
 - **Service:** `caddy.service`
-- **Version:** 2.11.2, with caddy-dns/cloudflare 0.2.4 (pinned in `caddy/go.mod` in the source tree)
+- **Version:** 2.11.9, with caddy-dns/cloudflare 0.2.4 (pinned in `caddy/go.mod` in the source tree)
 
 ### 3. Joinery agent (unjoined), for security fixes
 

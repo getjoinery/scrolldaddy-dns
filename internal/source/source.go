@@ -373,6 +373,26 @@ func (m *Manager) Health() Health {
 	return h
 }
 
+// Logged names every device whose queries are logged, by resolver UID. ok is
+// false unless each site answered its last poll: a site that did not may have
+// devices this process does not know of, and theirs must not pass for deleted.
+func (m *Manager) Logged() (uids map[string]bool, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	uids = map[string]bool{}
+	for _, st := range m.sites {
+		if st.snap == nil || st.lastOK.IsZero() || st.lastErr != "" {
+			return nil, false
+		}
+		for _, d := range st.snap.Devices {
+			if d.LogQueries {
+				uids[d.UID] = true
+			}
+		}
+	}
+	return uids, len(m.sites) > 0
+}
+
 // Run keeps the cache fresh until ctx ends: it polls the sites every
 // interval (and whenever trigger fires), and refreshes lists when a poll
 // names new ones and hourly otherwise. onReady runs once, the first time

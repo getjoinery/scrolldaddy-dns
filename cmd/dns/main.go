@@ -153,6 +153,9 @@ func main() {
 		}
 	}
 	go mgr.Run(ctx, reloadTrigger, onReady)
+	if ql != nil {
+		go sweepLogs(ql, mgr)
+	}
 
 	// 4. Start DoH server
 	go func() {
@@ -197,6 +200,25 @@ func main() {
 			}
 		case err := <-errCh:
 			log.Fatalf("FATAL server error: %v", err)
+		}
+	}
+}
+
+// logIdle is how long the query log of a device that is not logged any more is
+// kept after the last sweep that found it logged, or its last entry if later.
+const logIdle = 7 * 24 * time.Hour
+
+// sweepLogs removes, every hour, the query logs of devices that were deleted or
+// had logging switched off at their site.
+func sweepLogs(ql *querylog.Logger, mgr *source.Manager) {
+	for {
+		time.Sleep(time.Hour)
+		logged, ok := mgr.Logged()
+		if !ok {
+			continue
+		}
+		if n := ql.Sweep(logged, logIdle); n > 0 {
+			logger.Info("query logs removed for %d device(s) no longer logged", n)
 		}
 	}
 }

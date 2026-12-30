@@ -188,6 +188,36 @@ func TestOneFailingSiteKeepsItsDataAndTheOtherUpdates(t *testing.T) {
 	}
 }
 
+// Logged says whose query logs stay. A site that did not answer leaves it
+// without an answer, never with that site's devices missing.
+func TestLoggedNeedsEverySite(t *testing.T) {
+	a, b := sampleSnapshot("a1", "uid-a", nil), sampleSnapshot("b1", "uid-b", nil)
+	a.Devices[0].LogQueries = true
+	a.Devices = append(a.Devices, snapshot.Device{ID: 2, UID: "uid-off", Timezone: "UTC"})
+	b.Devices[0].LogQueries = true
+	siteA, siteB := newFakeSite(t, a), newFakeSite(t, b)
+	r := newRig(t, t.TempDir(), siteA, siteB)
+	if _, ok := r.mgr.Logged(); ok {
+		t.Error("before the first poll there is no answer")
+	}
+	siteB.set(func(f *fakeSite) { f.failing = true })
+	r.mgr.Poll(context.Background())
+	if _, ok := r.mgr.Logged(); ok {
+		t.Error("with a site not answering there is no answer")
+	}
+	siteB.set(func(f *fakeSite) { f.failing = false })
+	r.mgr.Poll(context.Background())
+	uids, ok := r.mgr.Logged()
+	if !ok || len(uids) != 2 || !uids["uid-a"] || !uids["uid-b"] {
+		t.Errorf("Logged() = %v, %v; want the two logged devices", uids, ok)
+	}
+	siteB.set(func(f *fakeSite) { f.failing = true })
+	r.mgr.Poll(context.Background())
+	if _, ok := r.mgr.Logged(); ok {
+		t.Error("nor once a site stops answering")
+	}
+}
+
 func TestUnchangedSnapshotIsCheap(t *testing.T) {
 	lists := newFakeLists(t)
 	a := newFakeSite(t, sampleSnapshot("a1", "uid-a", map[string][]string{"ads": {lists.url("ads")}}))
